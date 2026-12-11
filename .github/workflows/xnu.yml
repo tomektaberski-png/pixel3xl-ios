@@ -12,7 +12,7 @@ on:
         description: RELEASE / DEVELOPMENT / DEBUG
         default: DEVELOPMENT
   push:
-    branches: [master]
+    branches: [main, master]
     paths:
       - "xnu/**"
       - ".github/workflows/xnu.yml"
