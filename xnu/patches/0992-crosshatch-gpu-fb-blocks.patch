@@ -1,0 +1,24 @@
+Pixel 3 XL: let the GPU's 2D engine map the whole 1440x2960 framebuffer.
+
+The boot framebuffer (1440*2960*4 = 0x1042000 bytes from 0x9d400000) spans
+9 2M blocks; blueline_gpu.c accepted at most 8, so the resident bring-up
+(bluegpu=8) failed with "the boot framebuffer is not usable by the 2D
+engine" after the GMU, GX, CP and zap had all come up, and iOS fell back to
+CPU presents with blueeagl still loaded. The blocks are L2 entries 16.. of
+the CP's table at GPU VA 0x02000000; nothing else uses entries 16..31 (the
+CP's own memory is entry 8, the GMU has its own table, surfaces are in
+L1[1]), so 16 blocks is safe.
+
+diff --git a/bsd/dev/blueline_gpu.c b/bsd/dev/blueline_gpu.c
+index 06bc6e1..dcf187e 100644
+--- a/bsd/dev/blueline_gpu.c
++++ b/bsd/dev/blueline_gpu.c
+@@ -3307,7 +3307,7 @@ zap_stage(void)
+ #define DR_OWN_VA		0x01020000u	/* in the CP's L3 table (0x01000000-0x011fffff), entries 32.. */
+ #define DR_OWN_FILL		0x5a5a5a5au
+ #define DR_FB_VA		0x02000000u	/* L2 entries 16.., 2M blocks */
+-#define DR_FB_MAX_BLK		8u
++#define DR_FB_MAX_BLK		16u	/* Pixel 3 XL: 1440x2960x4 from 0x9d400000 = 9 blocks (L2 16..24; the CP is at L2 8, surfaces in L1[1]) */
+ #define DR_FENCE_OFF		(CP_TARGET_OFF + 0x100u)	/* 16 bytes per submit, in the 0x11111111 target page */
+ #define DR_FENCE_VAL		0xd7a00000u
+ #define BLK_2M			0x200000ull
