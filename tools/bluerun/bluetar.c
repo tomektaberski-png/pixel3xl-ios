@@ -275,7 +275,12 @@ main(int argc, char **argv)
 		} else {
 			mkparents(path);
 			if (type == '5') {
-				struct stat st;
+				struct stat st, target;
+				if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode) && stat(path, &target) == 0 &&
+				    S_ISDIR(target.st_mode)) {
+					/* a symlink to a directory (iOS: /var -> private/var) stays: unpack through it */
+					goto next;
+				}
 				if (lstat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
 					(void)unlink(path);
 				}
@@ -358,6 +363,7 @@ main(int argc, char **argv)
 		if (!ok) {
 			errs++;
 		}
+next:
 		free(longname);
 		free(longlink);
 		longname = longlink = NULL;

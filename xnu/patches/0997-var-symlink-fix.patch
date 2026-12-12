@@ -1,0 +1,85 @@
+Put /var back as the symlink private/var when it is a directory.
+
+An early tools/bluerun/bluetar (tools/jailbreak.sh), unpacking the Procursus
+bootstrap's "./var/" entry, replaced iOS's /var -> private/var symlink with an
+empty directory. The running system did not notice; the next boot panicked
+in launchd's tzinit boot task ("Bad zoneinfo link", /var/db/timezone gone).
+Right after bluepush, before launchd: if /var is a directory, rename it to
+/var.broken (.broken2, ...), make the symlink, and move /var.broken/jb to
+/private/var/jb if that is free. Adds sweet_vfs_rename. bluevarfix=0 turns
+it off.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 4bcc32b..01e6ca1 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -959,6 +959,50 @@ bsd_init(void)
+ 		extern void blueline_payload_install(void);
+ 		blueline_payload_install();
+ 	}
++	{
++		/*
++		 * 0997: /var must be the symlink private/var. An early bluetar (tools/jailbreak.sh)
++		 * unpacking the Procursus bootstrap's "./var/" entry replaced it with a directory,
++		 * and the next boot panicked in launchd's tzinit task (no /var/db/timezone). If
++		 * /var is a directory: rename it to /var.broken (then .broken2, ...), make the
++		 * symlink, and move a /var.broken/jb bootstrap to /private/var/jb if that is
++		 * free. bluevarfix=0 turns it off.
++		 */
++		extern int sweet_vfs_symlink(const char *target, const char *link);
++		extern int sweet_vfs_rename(const char *from, const char *to);
++		int on = 1;
++		vnode_t vp = NULLVP;
++		(void)PE_parse_boot_argn("bluevarfix", &on, sizeof(on));
++		if (on && vnode_lookup("/var", VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_kernel()) == 0) {
++			bool isdir = vnode_vtype(vp) == VDIR;
++			vnode_put(vp);
++			if (isdir) {
++				char moved[32] = "/var.broken";
++				int err = sweet_vfs_rename("/var", moved);
++				for (int i = 2; err == EEXIST || err == ENOTEMPTY; i++) {
++					if (i > 9) {
++						break;
++					}
++					snprintf(moved, sizeof(moved), "/var.broken%d", i);
++					err = sweet_vfs_rename("/var", moved);
++				}
++				int lerr = err ? -1 : sweet_vfs_symlink("private/var", "/var");
++				printf("BLUE VARFIX: /var was a directory: renamed to %s (%d), symlink /var -> private/var (%d)\n",
++				    moved, err, lerr);
++				if (err == 0 && lerr == 0) {
++					char jb[48];
++					snprintf(jb, sizeof(jb), "%s/jb", moved);
++					vnode_t j = NULLVP;
++					if (vnode_lookup("/private/var/jb", VNODE_LOOKUP_NOFOLLOW, &j, vfs_context_kernel()) == 0) {
++						vnode_put(j);
++						printf("BLUE VARFIX: /private/var/jb exists: %s left where it is\n", jb);
++					} else {
++						printf("BLUE VARFIX: %s -> /private/var/jb (%d)\n", jb, sweet_vfs_rename(jb, "/private/var/jb"));
++					}
++				}
++			}
++		}
++	}
+ 	{
+ 		/* 0199: AppleIPAppender stand-in for CommCenter (iokit/Kernel/arm/MiniIPAppender.cpp) */
+ 		extern void MiniIPAppenderStart(void);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index b1cafd5..f3fab8a 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -14729,4 +14729,14 @@ sweet_vfs_unlink(const char *path)
+ {
+ 	return unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
+ }
++
++/* 0997: rename of kernel-space paths (bsd_init.c: /var put back as a symlink) */
++int sweet_vfs_rename(const char *from, const char *to);
++
++int
++sweet_vfs_rename(const char *from, const char *to)
++{
++	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from),
++	           AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, 0);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
