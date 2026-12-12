@@ -295,7 +295,7 @@ struct eagl {
 	id object;                      /* the EAGLContext */
 	struct hakios_gl *gl;
 	unsigned long api;
-	struct image images[256];
+	struct image images[2048];      /* 256 ran out with several apps open: black boxes where layers were */
 	unsigned image_count;
 	GLuint framebuffer;             /* the one bound */
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
@@ -645,11 +645,18 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 	struct image *image = image_of(e, texture);
 
 	if (image == NULL) {
+		static unsigned said_full;
 		if (e->image_count == sizeof(e->images) / sizeof(e->images[0])) {
-			say("hakios-gl: more textures with IOSurfaces than there is room for\n");
+			if (said_full++ < 20) {
+				say("hakios-gl: more textures with IOSurfaces than there is room for\n");
+			}
 			return NULL;
 		}
 		image = &e->images[e->image_count++];
+		/* a count that only climbs is a leak: say so at 256, 512, 1024 */
+		if (e->image_count >= 256 && (e->image_count & (e->image_count - 1)) == 0) {
+			say("hakios-gl: %u textures with IOSurfaces now\n", e->image_count);
+		}
 	} else {
 		if (image->mirror != 0) {
 			glDeleteTextures(1, &image->mirror);
