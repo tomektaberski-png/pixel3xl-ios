@@ -18,7 +18,8 @@ for t in apfs-fuse rsync; do command -v $t >/dev/null || { echo "needs $t" >&2; 
 work=$(mktemp -d "${TMPDIR:-/tmp}/remigrate.XXXXXX")
 cleanup() {
 	for m in "$work/root" "$work/os"; do
-		mountpoint -q "$m" 2>/dev/null && { sudo umount "$m" || sudo fusermount -u "$m" || true; }
+		# /proc/mounts, not mountpoint: a root-owned FUSE mount cannot be stat'ed by the user
+		grep -qF " $m " /proc/mounts && { sudo umount "$m" || sudo fusermount -u "$m" || true; }
 	done
 	rm -f "$work/os.dmg"; rmdir "$work/root" "$work/os" "$work" 2>/dev/null || true
 }
