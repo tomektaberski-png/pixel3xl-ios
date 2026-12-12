@@ -279,9 +279,16 @@ def adsp_firmware(d):
 
 
 def wlan_firmware(d):
-    """wlanmdsp.mbn (an ELF) + bdwlan-blueline.bin from DIR (the vendor image's /firmware)."""
+    """wlanmdsp.mbn (an ELF) + the board file from DIR (the vendor image's /firmware):
+    bdwlan-crosshatch.bin (Pixel 3 XL) if there, else bdwlan-blueline.bin (Pixel 3)."""
     mdsp = open(os.path.join(d, 'wlanmdsp.mbn'), 'rb').read()
-    bdf = open(os.path.join(d, 'bdwlan-blueline.bin'), 'rb').read()
+    for board in ('bdwlan-crosshatch.bin', 'bdwlan-blueline.bin'):
+        if os.path.exists(os.path.join(d, board)):
+            break
+    else:
+        sys.exit('--wlan-fw %s: no bdwlan-crosshatch.bin or bdwlan-blueline.bin' % d)
+    bdf = open(os.path.join(d, board), 'rb').read()
+    print('  /blueline-wlan board file %s (%d bytes)' % (board, len(bdf)), file=sys.stderr)
     if mdsp[:4] != b'\x7fELF':
         sys.exit('--wlan-fw %s: wlanmdsp.mbn is not an ELF' % d)
     return mdsp, bdf
@@ -471,7 +478,7 @@ if __name__ == '__main__':
     ap.add_argument('--adsp-fw', metavar='DIR',
                     help='add /blueline-adsp: DIR/adsp.mdt and adsp.bNN (from vendor /firmware)')
     ap.add_argument('--wlan-fw', metavar='DIR',
-                    help='add /blueline-wlan: DIR/wlanmdsp.mbn and DIR/bdwlan-blueline.bin (from vendor /firmware)')
+                    help='add /blueline-wlan: DIR/wlanmdsp.mbn and DIR/bdwlan-crosshatch.bin or bdwlan-blueline.bin (from vendor /firmware)')
     ap.add_argument('--haptic-fw', metavar='DIR',
                     help='add /blueline-haptic "wmfw" + "wavetable" from DIR/cs40l20.wmfw, cs40l20.bin')
     ap.add_argument('--canvas', default='1125x2313', metavar='WxH',
