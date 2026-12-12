@@ -21,7 +21,7 @@ trap 'rm -rf "$tmp"' EXIT
 tar -xf "$tools" -C "$tmp" ./usr/local/bin/bluetar
 sh put "$tmp/usr/local/bin/bluetar" /usr/local/bin/bluetar 755
 
-if sh run /usr/local/bin/bluels /var/jb/usr/bin/dpkg 2>&1 | grep -q "No such file"; then
+if ! sh run /usr/local/bin/bluels /var/jb/usr/bin 2>&1 | grep -q -w "dpkg"; then
 	echo "== bootstrap: decompressing"
 	zstd -dcq "$boot" > "$tmp/bootstrap.tar"
 	echo "== bootstrap: copying $(( $(stat -c %s "$tmp/bootstrap.tar") / 1048576 )) MB to the phone"
