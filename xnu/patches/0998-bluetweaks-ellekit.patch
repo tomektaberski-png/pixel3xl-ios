@@ -1,0 +1,165 @@
+bluetweaks: ElleKit's tweak loader in SpringBoard and apps, from the kernel.
+
+sweet_exec_env adds /var/jb/usr/lib/ellekit/libinjector.dylib to
+DYLD_INSERT_LIBRARIES of SpringBoard and of every executable under
+/Applications, /var/containers/Bundle/Application and /var/jb/Applications
+(after blueeagl/bluemis from sweetenv when there are any, else on its own).
+bluetweaks=2 covers every executable except launchd, backboardd and the bluerun
+tools; 0 is off; blueapps=1 sets 1. Without ElleKit installed dyld lets the
+missing library go (sweet_amfi.c), and ElleKit's own safe mode file
+/var/mobile/.eksafemode keeps tweaks out. ElleKit's launchd loader is not used.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index b9f3283..9ef08b9 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -455,23 +455,92 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+  * several names per entry split by '|' (backboardd's blueeagl plus bluemis for
+  * installd and com.apple.MobileInstallationHelperService; boot-args max 608).
+  */
++/*
++ * 0998: bluetweaks=1 also puts ElleKit's tweak loader into SpringBoard and every
++ * app (/Applications, /var/containers/Bundle/Application, /var/jb/Applications):
++ * its DYLD_INSERT_LIBRARIES gets SWEET_TWEAK_LOADER after what sweetenv gives
++ * (blueeagl, bluemis), or one of its own. dyld lets a missing library go
++ * (sweet_amfi.c), so this is harmless without ElleKit; the loader itself stays
++ * out when /var/mobile/.eksafemode exists. bluetweaks=2 adds every other
++ * executable except launchd, backboardd and the bluerun tools; 0 is off.
++ * blueapps=1 means bluetweaks=1 (pexpert/gen/bootargs.c).
++ */
++#define SWEET_TWEAK_LOADER "/var/jb/usr/lib/ellekit/libinjector.dylib"
++
++static bool
++sweet_tweak_target(const char *path, const char *base)
++{
++	static int mode = -1;
++	static const char *const apps[] = {
++		"/Applications/", "/private/var/containers/Bundle/Application/",
++		"/var/containers/Bundle/Application/", "/var/jb/Applications/",
++		"/private/var/jb/Applications/",
++	};
++	static const char *const never[] = {
++		"launchd", "backboardd", "bluesh", "bluerun", "blueps", "bluels", "bluetar",
++	};
++	if (mode < 0) {
++		int m = 0;
++		(void)PE_parse_boot_argn("bluetweaks", &m, sizeof(m));
++		mode = m;
++	}
++	if (mode <= 0 || path[0] != '/') {
++		return false;
++	}
++	if (strcmp(base, "SpringBoard") == 0) {
++		return true;
++	}
++	for (size_t i = 0; i < sizeof(apps) / sizeof(apps[0]); i++) {
++		if (strncmp(path, apps[i], strlen(apps[i])) == 0) {
++			return true;
++		}
++	}
++	if (mode < 2) {
++		return false;
++	}
++	for (size_t i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
++		if (strcmp(base, never[i]) == 0) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static int
++sweet_exec_add_env(struct image_params *imgp, int ptr_size, const char *base, const char *var)
++{
++	int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(var), UIO_SYSSPACE, TRUE);
++	if (error) {
++		return error;
++	}
++	if (imgp->ip_argspace < ptr_size) {
++		return E2BIG;
++	}
++	imgp->ip_argspace -= ptr_size;
++	imgp->ip_envc++;
++	printf("SWEET ENV: %s += %s\n", base, var);
++	return 0;
++}
++
+ static int
+ sweet_exec_env(struct image_params *imgp, int ptr_size)
+ {
+ 	static char spec[512];
+ 	static int state;       /* 0 not parsed, 1 none, 2 set */
++	static const char insert[] = "DYLD_INSERT_LIBRARIES=";
+ 	if (state == 0) {
+ 		state = PE_parse_boot_argn("sweetenv", spec, sizeof(spec)) && spec[0] ? 2 : 1;
+ 	}
+-	if (state != 2) {
+-		return 0;
+-	}
+ 	const char *path = imgp->ip_strings + strlen("executable_path="), *base = path;
+ 	for (const char *c = path; *c; c++) {
+ 		if (*c == '/') {
+ 			base = c + 1;
+ 		}
+ 	}
++	bool tweak = sweet_tweak_target(path, base);
++	if (state != 2) {
++		spec[0] = '\0';
++	}
+ 	for (const char *e = spec; *e; ) {
+ 		size_t n = 0, end = 0;
+ 		while (e[end] && e[end] != ';') {
+@@ -489,24 +558,22 @@ sweet_exec_env(struct image_params *imgp, int ptr_size)
+ 		if (n < end && match) {
+ 			const char *p = e + n + 1, *stop = e + end;
+ 			while (p < stop) {
+-				char var[128];
++				char var[128 + sizeof(SWEET_TWEAK_LOADER) + 1];
+ 				size_t len = 0;
+ 				while (p + len < stop && p[len] != ',') {
+ 					len++;
+ 				}
+-				if (len > 0 && len < sizeof(var)) {
++				if (len > 0 && len < 128) {
+ 					memcpy(var, p, len);
+ 					var[len] = '\0';
+-					int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(var), UIO_SYSSPACE, TRUE);
++					if (tweak && strncmp(var, insert, sizeof(insert) - 1) == 0) {
++						strlcat(var, ":" SWEET_TWEAK_LOADER, sizeof(var));
++						tweak = false;
++					}
++					int error = sweet_exec_add_env(imgp, ptr_size, base, var);
+ 					if (error) {
+ 						return error;
+ 					}
+-					if (imgp->ip_argspace < ptr_size) {
+-						return E2BIG;
+-					}
+-					imgp->ip_argspace -= ptr_size;
+-					imgp->ip_envc++;
+-					printf("SWEET ENV: %s += %s\n", base, var);
+ 				}
+ 				p += len;
+ 				if (p < stop && *p == ',') {
+@@ -519,6 +586,9 @@ sweet_exec_env(struct image_params *imgp, int ptr_size)
+ 			e++;
+ 		}
+ 	}
++	if (tweak) {
++		return sweet_exec_add_env(imgp, ptr_size, base, "DYLD_INSERT_LIBRARIES=" SWEET_TWEAK_LOADER);
++	}
+ 	return 0;
+ }
+ #endif
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 1afb20c..42969ea 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -207,6 +207,7 @@ static const struct {
+ } blue_ui_set[] = {
+ 	{ "blueapps", "sweetenv", 0, "backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/blueeagl.dylib;"
+ 	  "installd|com.apple.MobileInstallationHelperService|SpringBoard:DYLD_INSERT_LIBRARIES=/usr/lib/bluemis.dylib" },
++	{ "blueapps", "bluetweaks", 1, NULL },		/* 0998: ElleKit's tweak loader in SpringBoard and apps */
+ 	{ "blueui", "bluegpu", 8, NULL },
+ 	{ "blueui", "bluegpu_mhz", 710, NULL },
+ 	{ "blueui", "bluegpu_dcvs", 1, NULL },		/* 0198: load-based GPU clock with input boost */

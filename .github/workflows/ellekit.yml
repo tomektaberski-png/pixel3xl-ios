@@ -1,0 +1,106 @@
+# ElleKit (tweak injection, BSD-3-Clause, github.com/tealbathingsuit/ellekit) built
+# from source at v1.1.3 as a rootless deb for Sileo/dpkg, plus our test tweak
+# (tools/tweaks/bluetweaktest). Artifact ellekit-<runner>: ellekit_*.deb and
+# bluetweaktest.deb. tools/tweaks/README.md says how they go onto the phone.
+#
+# Changed from upstream's package: the postinst no longer runs ElleKit's loader
+# (it would inject pspawn into launchd with task_for_pid); the kernel puts the
+# tweak loader into SpringBoard and apps instead (0998 bluetweaks), and the
+# /etc/rc.d/ellekit-loader link is left out for the same reason.
+name: ellekit
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/tweaks/**'
+      - '.github/workflows/ellekit.yml'
+
+env:
+  ELLEKIT_REPO: tealbathingsuit/ellekit
+  ELLEKIT_COMMIT: 24033cc3cfa78cfd64908fc9f4b63f1880adeb93   # tag v1.1.3
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ELLEKIT_REPO }}
+          ref: ${{ env.ELLEKIT_COMMIT }}
+          path: ellekit
+          fetch-depth: 0
+
+      - name: Tools (ldid, dpkg)
+        run: brew install ldid dpkg
+
+      - name: Oldest Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          echo "using $XC"
+
+      - name: No launchd loader in the package
+        working-directory: ellekit
+        run: |
+          set -e
+          grep -q '^    run_loader$' packaging/postinst
+          sed -i '' 's/^    run_loader$/    true  # sweet: the kernel injects the tweak loader (0998)/' packaging/postinst
+          grep -q 'etc/rc.d/ellekit-loader' Makefile
+          sed -i '' '/etc\/rc.d/d' Makefile
+          if grep -E '^[[:space:]]+run_loader$' packaging/postinst; then exit 1; fi
+          grep -n 'sweet' packaging/postinst
+
+      - name: Build ElleKit (rootless deb)
+        working-directory: ellekit
+        run: make deb-ios-rootless RELEASE=1 ONLY_TAG=1
+
+      - name: Check the binaries
+        working-directory: ellekit
+        run: |
+          set -e
+          D=$(ls packages/ellekit_*_iphoneos-arm64.deb)
+          rm -rf x && mkdir x && dpkg-deb -x "$D" x
+          dpkg-deb -I "$D"
+          find x -type f -o -type l | sort
+          for f in x/var/jb/usr/lib/libellekit.dylib x/var/jb/usr/lib/ellekit/libinjector.dylib; do
+            lipo -info "$f"; vtool -show-build "$f" | grep -E 'platform|minos'
+            codesign -d -v "$f" 2>&1 | grep -E 'Signature|Identifier'
+          done
+          [ ! -e x/var/jb/etc/rc.d/ellekit-loader ]
+
+      - name: Test tweak (bluetweaktest)
+        run: |
+          set -e
+          T=tools/tweaks/bluetweaktest
+          S=$(xcrun --sdk iphoneos --show-sdk-path)
+          R=$RUNNER_TEMP/tweak
+          mkdir -p "$R/DEBIAN" "$R/var/jb/usr/lib/TweakInject"
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$S" -miphoneos-version-min=15.0 -O2 -Wall \
+            -dynamiclib -o "$R/var/jb/usr/lib/TweakInject/bluetweaktest.dylib" $T/bluetweaktest.c
+          ldid -S "$R/var/jb/usr/lib/TweakInject/bluetweaktest.dylib"
+          cp $T/bluetweaktest.plist "$R/var/jb/usr/lib/TweakInject/"
+          cat > "$R/DEBIAN/control" <<CTL
+          Package: com.blueline.bluetweaktest
+          Name: bluetweaktest
+          Version: 1.0
+          Architecture: iphoneos-arm64
+          Depends: ellekit
+          Maintainer: pixel3xl-ios
+          Section: Tweaks
+          Description: Test tweak: hooks getloadavg in SpringBoard, writes /var/mobile/bluetweaktest.log
+          CTL
+          sed -i '' 's/^ *//' "$R/DEBIAN/control"
+          dpkg-deb --root-owner-group -b "$R" ellekit/packages/bluetweaktest.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ellekit-${{ matrix.runner }}
+          path: ellekit/packages/*.deb
