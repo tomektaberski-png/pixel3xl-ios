@@ -73,6 +73,8 @@ jobs:
           [ -f gpu/mesa-ios/out/gles-triangle ] && cp gpu/mesa-ios/out/gles-triangle "$R/usr/local/bin/"
           cp -R audio/redwood-hal/out/RedwoodAudio.driver "$R/System/Library/Audio/Plug-Ins/HAL/"
           for b in bluerun hello bluesh bluectl bluels blueps; do cp "tools/bluerun/out/$b" "$R/usr/local/bin/"; done
+          # debug symbols stay off the phone (RedwoodAudio.driver's build puts its .dSYM inside)
+          find "$R" -name '*.dSYM' -prune -exec rm -rf {} +
           chmod 755 "$R"/usr/local/bin/* "$R"/usr/lib/*.dylib
           # every Mach-O must be signed (ad-hoc): the kernel refuses unsigned code pages
           bad=0
