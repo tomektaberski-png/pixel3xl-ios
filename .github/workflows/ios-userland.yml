@@ -4,7 +4,8 @@ name: ios-userland
 #   gpu/mesa-ios     bluegl.dylib (Mesa freedreno, GLES 3 over the kernel's BlueGPU)
 #   gpu/eagl-ios     blueeagl.dylib + blueeagl-gl.dylib (CoreAnimation's GLES renderer on Mesa)
 #   audio/redwood-hal RedwoodAudio.driver (the HAL plug-in writing /dev/redwood-audio)
-#   tools/bluerun    bluerun, bluesh, bluectl, bluels, blueps (tests and the USB shell)
+#   tools/bluerun    bluerun, bluesh, bluectl, bluels, blueps (tests and the USB shell), blueinstall (sideloading)
+#   tools/apps/bluemis  bluemis.dylib (installd accepts self-signed apps; boot with blueapps=1)
 # One artifact, ios-userland.tar, laid out as the paths on the iOS root
 # (tools/install-userland-linux.sh puts it there).
 
@@ -15,6 +16,7 @@ on:
       - 'gpu/**'
       - 'audio/**'
       - 'tools/bluerun/**'
+      - 'tools/apps/**'
       - '.github/workflows/ios-userland.yml'
 
 jobs:
@@ -68,6 +70,9 @@ jobs:
         run: |
           cd tools/bluerun
           ./build.sh bluesh.c bluectl.c bluels.c blueps.c
+          ./build-blueinstall.sh
+      - name: bluemis (sideloading)
+        run: tools/apps/bluemis/build.sh
 
       - name: Pack as root paths
         run: |
@@ -78,7 +83,8 @@ jobs:
           [ -f gpu/eagl-ios/out/eagl-test ] && cp gpu/eagl-ios/out/eagl-test "$R/usr/local/bin/"
           [ -f gpu/mesa-ios/out/gles-triangle ] && cp gpu/mesa-ios/out/gles-triangle "$R/usr/local/bin/"
           cp -R audio/redwood-hal/out/RedwoodAudio.driver "$R/System/Library/Audio/Plug-Ins/HAL/"
-          for b in bluerun hello bluesh bluectl bluels blueps; do cp "tools/bluerun/out/$b" "$R/usr/local/bin/"; done
+          for b in bluerun hello bluesh bluectl bluels blueps blueinstall; do cp "tools/bluerun/out/$b" "$R/usr/local/bin/"; done
+          cp tools/apps/bluemis/out/bluemis.dylib "$R/usr/lib/"
           # debug symbols stay off the phone (RedwoodAudio.driver's build puts its .dSYM inside)
           find "$R" -name '*.dSYM' -prune -exec rm -rf {} +
           chmod 755 "$R"/usr/local/bin/* "$R"/usr/lib/*.dylib
