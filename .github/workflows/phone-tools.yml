@@ -1,6 +1,7 @@
 # The small phone tools only (minutes, no Mesa): tools/bluerun (bluesh, bluectl, bluels,
 # blueps, blueinstall, bluetar) and tools/apps/bluemis. Artifact phone-tools-<runner>:
-# phone-tools.tar with root paths (usr/local/bin, usr/lib), ad-hoc signed. ios-userland.yml
+# phone-tools.tar with root paths (usr/local/bin, usr/lib), ad-hoc signed, and
+# BlueInstaller.ipa (tools/apps/installer: sideloading on the phone). ios-userland.yml
 # builds the same tools along with the GPU and audio userland.
 name: phone-tools
 
@@ -38,6 +39,11 @@ jobs:
       - name: bluemis
         run: tools/apps/bluemis/build.sh
 
+      - name: BlueInstaller.app
+        run: |
+          tools/apps/installer/build.sh
+          cp tools/apps/installer/out/BlueInstaller.ipa "$RUNNER_TEMP/"
+
       - name: Pack as root paths
         run: |
           R=$RUNNER_TEMP/root
@@ -57,4 +63,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: phone-tools-${{ matrix.runner }}
-          path: ${{ runner.temp }}/phone-tools.tar
+          path: |
+            ${{ runner.temp }}/phone-tools.tar
+            ${{ runner.temp }}/BlueInstaller.ipa
