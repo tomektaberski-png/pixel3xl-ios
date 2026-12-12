@@ -104,10 +104,18 @@ def _der(buf, off):
 
 
 def _lzfse_decode(data):
-    """Decode an LZFSE ("bvx2") stream with macOS's libcompression."""
+    """Decode an LZFSE ("bvx2") stream: macOS's libcompression, elsewhere
+    the lzfse tool (Debian/Ubuntu: apt install lzfse)."""
     import ctypes
     import ctypes.util
-    lib = ctypes.CDLL(ctypes.util.find_library('compression'))
+    name = ctypes.util.find_library('compression')
+    if name is None:
+        import shutil
+        import subprocess
+        if shutil.which('lzfse') is None:
+            raise SystemExit('LZFSE: no libcompression here; install the lzfse tool (sudo apt install lzfse)')
+        return subprocess.run(['lzfse', '-decode'], input=data, capture_output=True, check=True).stdout
+    lib = ctypes.CDLL(name)
     fn = lib.compression_decode_buffer
     fn.restype = ctypes.c_size_t
     fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
