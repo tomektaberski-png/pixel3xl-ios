@@ -1,0 +1,121 @@
+Hold a GPU draw for the display's latch only for the buffer being replaced.
+
+blue_dpu_flip_settle (0157/0158) held every GPU draw into a surface the display
+still held, for ~5.3 ms, on most frames (19489 holds against 5384 two-buffer
+flips): the buffer on screen counted too, and waiting for a latch does nothing
+for it. Now only a draw into fRetiring, the buffer a pending flip replaces,
+waits (sweet_fb_retiring, SweetFramebuffer.cpp). The DPU's 5 s line counts the
+draws not held. bluedpu_settle_all=1 goes back to holding both.
+
+diff --git a/iokit/Kernel/arm/BlueDPU.cpp b/iokit/Kernel/arm/BlueDPU.cpp
+index 5aa6a13..7efa053 100644
+--- a/iokit/Kernel/arm/BlueDPU.cpp
++++ b/iokit/Kernel/arm/BlueDPU.cpp
+@@ -1474,6 +1474,7 @@ static bool bd_flip_sync;               /* wait for every latch (bluedpu_flip_sy
+ static uint32_t bd_n_cycle2, bd_n_cycle3;       /* flips of the buffer replaced 1 / 2+ flips ago */
+ static char bd_slots[48];               /* pool slot of the first flips, for the log */
+ static uint32_t bd_n_settle, bd_settle_max_us;  /* GPU frames held for a latch */
++static uint32_t bd_n_settle_skip;               /* 0999: draws into the shown buffer, not held */
+ static uint64_t bd_settle_us;
+ static IOBufferMemoryDescriptor *bd_pool[BD_POOL_MAX];
+ static uint64_t bd_pool_pa[BD_POOL_MAX];
+@@ -1724,6 +1725,13 @@ blue_dpu_flip_settle(void)
+ 	return us;
+ }
+ 
++/* 0999: a draw into a buffer the display holds, but not the one a pending flip replaces */
++extern "C" void
++blue_dpu_settle_skipped(void)
++{
++	__atomic_add_fetch(&bd_n_settle_skip, 1, __ATOMIC_RELAXED);
++}
++
+ /* 0158: a flip flushed whose latch has not been seen (lock-free; vsync timer) */
+ int
+ blue_dpu_latch_pending(void)
+@@ -1966,11 +1974,11 @@ blue_dpu_stat(int kind, uint64_t dt)
+ 		    bd_n_vsync, swaps, bd_n_present, bd_n_present ? bd_present_us / bd_n_present : 0, bd_present_max_us);
+ 		if (bd_flip_lock != NULL) {
+ 			uint32_t nf = bd_n_flip, nu = bd_n_unflip;
+-			IOLog("BLUE DPU: 5s: %u flips (total %u), %u unflips, clean avg %llu us, latch avg %llu us max %u us, %s, %s; buffers cycled 2: %u, 3+: %u, slots %s; GPU held for a latch %u times, avg %llu us max %u us\n",
++			IOLog("BLUE DPU: 5s: %u flips (total %u), %u unflips, clean avg %llu us, latch avg %llu us max %u us, %s, %s; buffers cycled 2: %u, 3+: %u, slots %s; GPU held for a latch %u times, avg %llu us max %u us, not held %u\n",
+ 			    nf - bd_last_flip, nf, nu - bd_last_unflip, nf ? bd_clean_us / nf : 0, nf ? bd_latch_us / nf : 0,
+ 			    bd_latch_max_us, bd_flipped ? "flipped" : "on the panel buffer", bd_flip_on ? "flip on" : "flip off",
+ 			    bd_n_cycle2, bd_n_cycle3, bd_slots, bd_n_settle, bd_n_settle ? bd_settle_us / bd_n_settle : 0,
+-			    bd_settle_max_us);
++			    bd_settle_max_us, bd_n_settle_skip);
+ 			bd_last_flip = nf;
+ 			bd_last_unflip = nu;
+ 		}
+diff --git a/iokit/Kernel/arm/BlueGPUUserClient.cpp b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+index 2a74e3c..8f8d3f0 100644
+--- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
++++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+@@ -74,6 +74,8 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+ extern uint32_t blue_dpu_flip_settle(void);     /* 0157, BlueDPU.cpp */
++extern void blue_dpu_settle_skipped(void);      /* 0999, BlueDPU.cpp */
++extern void *volatile sweet_fb_retiring;        /* 0999, SweetFramebuffer.cpp */
+ }
+ 
+ #define BG_MAX_BOS              4096u           /* handles per connection */
+@@ -727,7 +729,22 @@ again:
+ 		BGBo *wb = bg_lookup(c, bos[i].handle);
+ 		/* 0158: only a surface the display still holds (2 buffers); 3+ buffers never wait */
+ 		if (bos[i].flags & BLUE_GPU_SUBMIT_BO_WRITE && wb->kind == BG_SURF && sweet_surface_in_use(wb->surf)) {
+-			(void)blue_dpu_flip_settle();   /* 0157: maybe the buffer a pending flip replaces */
++			/*
++			 * 0999: and of those only the buffer the pending flip replaces, which the DPU may
++			 * still fetch. The one on screen was held too (5 ms, most frames: stutter), and
++			 * waiting for a latch does nothing for it. bluedpu_settle_all=1: wait for both.
++			 */
++			static int settle_all = -1;
++			if (settle_all < 0) {
++				int v = 0;
++				(void)PE_parse_boot_argn("bluedpu_settle_all", &v, sizeof(v));
++				settle_all = v;
++			}
++			if (settle_all || (void *)wb->surf == sweet_fb_retiring) {
++				(void)blue_dpu_flip_settle();   /* 0157: the buffer a pending flip replaces */
++			} else {
++				blue_dpu_settle_skipped();
++			}
+ 			break;
+ 		}
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bceb89c..819fe18 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -940,6 +940,14 @@ AppleCLCD::consoleOnce(void)
+ 	}
+ }
+ 
++/*
++ * 0999: the buffer a pending flip replaces (fRetiring), for the GPU's submit path:
++ * only a draw into it has to wait for the latch (blue_dpu_flip_settle). A draw into
++ * the buffer on screen, or the one the flip goes to, gains nothing by waiting.
++ * Read without the lock: a stale value costs one wait too many or too few frames.
++ */
++extern "C" { void *volatile sweet_fb_retiring; }
++
+ /* 0158: s is on screen now (flip done; the flip waited for the latch before it). fPresentLock held. */
+ void
+ AppleCLCD::displayHold(SweetSurface *s)
+@@ -949,6 +957,7 @@ AppleCLCD::displayHold(SweetSurface *s)
+ 	}
+ 	displayDrop(false);     /* the buffer two flips back: its replacement latched before this flip */
+ 	fRetiring = fShown;
++	sweet_fb_retiring = fRetiring;
+ 	s->retain();
+ 	sweet_surface_display_use(s, 1);
+ 	fShown = s;
+@@ -959,6 +968,7 @@ void
+ AppleCLCD::displayDrop(bool all)
+ {
+ 	if (fRetiring != NULL) {
++		sweet_fb_retiring = NULL;
+ 		sweet_surface_display_use(fRetiring, -1);
+ 		OSSafeReleaseNULL(fRetiring);
+ 	}
