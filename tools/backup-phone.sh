@@ -31,11 +31,12 @@ adb shell 'ls -l /dev/block/by-name/' | tr -d '\r' > "$out/by-name.txt"
 
 for p in persist modemst1 modemst2 fsg fsc modemcal devinfo cdt sec misc keystore frp ssd; do
 	adb exec-out "dd if=/dev/block/by-name/$p bs=1M 2>/dev/null" > "$out/$p.img"
-	echo "$p: $(stat -f %z "$out/$p.img") bytes"
+	echo "$p: $(wc -c < "$out/$p.img" | tr -d ' ') bytes"	# stat -f is macOS-only
 done
 
 for f in "$out"/*.bin "$out"/*.img; do
 	[ -s "$f" ] || { echo "EMPTY: $f" >&2; exit 1; }
 done
-(cd "$out" && shasum -a 256 *.bin *.img > SHA256SUMS)
+sha256() { if command -v shasum >/dev/null; then shasum -a 256 "$@"; else sha256sum "$@"; fi; }
+(cd "$out" && sha256 *.bin *.img > SHA256SUMS)
 echo "backup in $out ($(du -sh "$out" | cut -f1))"
