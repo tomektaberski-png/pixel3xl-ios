@@ -1,0 +1,60 @@
+# The small phone tools only (minutes, no Mesa): tools/bluerun (bluesh, bluectl, bluels,
+# blueps, blueinstall, bluetar) and tools/apps/bluemis. Artifact phone-tools-<runner>:
+# phone-tools.tar with root paths (usr/local/bin, usr/lib), ad-hoc signed. ios-userland.yml
+# builds the same tools along with the GPU and audio userland.
+name: phone-tools
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/bluerun/**'
+      - 'tools/apps/**'
+      - '.github/workflows/phone-tools.yml'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Oldest Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          echo "using $XC"
+
+      - name: bluerun tools
+        run: |
+          cd tools/bluerun
+          ./build.sh bluesh.c bluectl.c bluels.c blueps.c bluetar.c
+          ./build-blueinstall.sh
+
+      - name: bluemis
+        run: tools/apps/bluemis/build.sh
+
+      - name: Pack as root paths
+        run: |
+          R=$RUNNER_TEMP/root
+          mkdir -p "$R/usr/lib" "$R/usr/local/bin"
+          for b in bluerun hello bluesh bluectl bluels blueps blueinstall bluetar; do cp "tools/bluerun/out/$b" "$R/usr/local/bin/"; done
+          cp tools/apps/bluemis/out/bluemis.dylib "$R/usr/lib/"
+          chmod 755 "$R"/usr/local/bin/* "$R"/usr/lib/*.dylib
+          bad=0
+          while read -r f; do
+            if ! codesign -d -v "$f" 2>&1 | grep -q 'Signature=adhoc'; then echo "NOT SIGNED: $f"; bad=1; fi
+          done < <(find "$R" -type f)
+          [ "$bad" = 0 ]
+          (cd "$R" && find . -type f | sort | xargs shasum -a 256) > "$R/SHA256SUMS-phone-tools"
+          COPYFILE_DISABLE=1 tar -C "$R" -cf "$RUNNER_TEMP/phone-tools.tar" .
+          tar -tvf "$RUNNER_TEMP/phone-tools.tar"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone-tools-${{ matrix.runner }}
+          path: ${{ runner.temp }}/phone-tools.tar
