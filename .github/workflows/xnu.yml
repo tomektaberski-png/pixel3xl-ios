@@ -51,7 +51,13 @@ jobs:
     # macos-latest is now macOS 26 / Xcode 26, whose iig emits IORPC.kernelContent
     # (absent in xnu-8796): OSObject.iig.cpp fails. macos-15's oldest Xcode
     # (16.0) builds this tree (same blacktop pin as ios-cupid's CI).
-    runs-on: macos-15
+    # Both macOS runner pools at once: the arm64 pool is often queued for a long time and the
+    # kernel is cross-built for arm64 either way; use whichever artifact comes first.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -134,12 +140,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu-kernel
+          name: xnu-kernel-${{ matrix.runner }}
           path: out/
           if-no-files-found: warn
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu-build-log
+          name: xnu-build-log-${{ matrix.runner }}
           path: build.log
