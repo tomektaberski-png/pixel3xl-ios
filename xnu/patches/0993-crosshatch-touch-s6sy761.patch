@@ -1,0 +1,225 @@
+Pixel 3 XL: touch through the Samsung S6SY761 (sec_ts) at 0x48.
+
+The XL's touch controller is a Samsung S6SY761 at I2C 0x48 on the same
+pins as the Pixel 3's STM FTS (GPIO 27/28 bit-banged, interrupt GPIO 125,
+bus switch GPIO 136, 3.3 V from ldoa19; crosshatch dtbo touchscreen@48,
+sec,max_coords 1440 2960). When the FTS at 0x49 does not answer, drive
+reset (GPIO 99, TLMM north) high, power the supply, read the S6SY761's id,
+wait for application mode, enable the touch functions (0x30: touch, palm,
+wet), clear the event stack and turn sensing on (0x10). Events: 8 bytes
+from 0x60, the rest (count in byte 7) from 0x61; coordinate events give
+the finger (tid - 1), state (press/move/release) and 12-bit x/y in panel
+pixels, scaled if the chip reports another size. The first 8 events are
+logged for bring-up.
+
+diff --git a/bsd/dev/blueline_touch.c b/bsd/dev/blueline_touch.c
+index dc083c8..7b2c727 100644
+--- a/bsd/dev/blueline_touch.c
++++ b/bsd/dev/blueline_touch.c
+@@ -66,6 +66,25 @@ void blueline_touch_init(void);
+ #define CMDDB_LOC_PA	0x0c3f000cu	/* AOP message RAM: cmd-db address, size */
+ 
+ #define FTS_ADDR	0x49u
++/*
++ * Pixel 3 XL (crosshatch): Samsung S6SY761 ("sec,sec_ts") at 0x48 on the
++ * same pins, interrupt, bus switch and supplies (crosshatch dtbo
++ * touchscreen@48). Command numbers and the 8-byte event layout as in
++ * Google's sec_ts driver for this phone; the code here is our own.
++ */
++#define SEC_ADDR		0x48u
++#define SEC_SENSE_ON		0x10u
++#define SEC_TOUCH_FUNCTION	0x30u	/* 2 bytes, little endian; bit 0 touch, 5 palm, 6 wet */
++#define SEC_PANEL_INFO		0x23u	/* 11 bytes: be16 x size, be16 y size, ..., [8] tx, [9] rx */
++#define SEC_READ_ID		0x52u	/* 3 bytes */
++#define SEC_BOOT_STATUS		0x55u	/* 1 byte: 0x20 application mode */
++#define SEC_ONE_EVENT		0x60u	/* 8 bytes */
++#define SEC_ALL_EVENTS		0x61u	/* 8 bytes x the count in byte 7 of the first */
++#define SEC_CLEAR_EVENTS	0x62u
++#define SEC_APP_MODE		0x20u
++#define SEC_RESET		99	/* TLMM north, driven high as sec_ts does */
++#define SEC_PANEL_W		1440	/* what sweet_hid_touch expects (SweetHID.cpp, 0991) */
++#define SEC_PANEL_H		2960
+ #define MAX_FINGERS	10
+ 
+ /* TLMM per-pin interrupt registers (pinctrl-msm): CFG bit 0 enable, 1 polarity
+@@ -252,6 +271,21 @@ fts_xfer(const uint8_t *cmd, uint32_t clen, uint8_t *out, uint32_t len)
+ 	return bb_xfer(&touch_bus, FTS_ADDR, cmd, clen, out, len);
+ }
+ 
++/* S6SY761: a register byte (plus data), then a repeated start and len bytes */
++static int
++sec_xfer(uint8_t reg, const uint8_t *data, uint32_t dlen, uint8_t *out, uint32_t len)
++{
++	uint8_t cmd[8];
++	if (dlen > sizeof(cmd) - 1) {
++		return EINVAL;
++	}
++	cmd[0] = reg;
++	for (uint32_t i = 0; i < dlen; i++) {
++		cmd[1 + i] = data[i];
++	}
++	return bb_xfer(&touch_bus, SEC_ADDR, cmd, 1 + dlen, out, len);
++}
++
+ /*
+  * Exported bit-banged buses for other drivers (C and C++), at most
+  * BBI2C_MAX_BUSES. tlmm_pa is the TLMM tile holding both pins (pin n's
+@@ -644,6 +678,108 @@ touch_thread(__unused void *arg, __unused wait_result_t wr_)
+ 	}
+ }
+ 
++static uint32_t sec_max_x = SEC_PANEL_W, sec_max_y = SEC_PANEL_H;
++
++static bool
++sec_start(void)
++{
++	uint8_t st = 0, info[11] = { 0 }, fn[2] = { 0 };
++	int e0 = EIO, e1, e2, e3, e4;
++
++	for (int i = 0; i < 30; i++) {		/* firmware up after power-on: about 100 ms */
++		e0 = sec_xfer(SEC_BOOT_STATUS, NULL, 0, &st, 1);
++		if (!e0 && st == SEC_APP_MODE) {
++			break;
++		}
++		delay(10000);
++	}
++	e1 = sec_xfer(SEC_PANEL_INFO, NULL, 0, info, sizeof(info));
++	if (!e1) {
++		uint32_t mx = ((uint32_t)info[0] << 8) | info[1], my = ((uint32_t)info[2] << 8) | info[3];
++		if (mx >= 100 && mx <= 8192 && my >= 100 && my <= 8192) {
++			sec_max_x = mx;
++			sec_max_y = my;
++		}
++	}
++	e2 = sec_xfer(SEC_TOUCH_FUNCTION, NULL, 0, fn, 2);
++	uint16_t f = (uint16_t)(fn[0] | (fn[1] << 8));
++	uint16_t want = (uint16_t)(f | 0x61u);		/* touch, palm, wet (sec_ts's default set) */
++	const uint8_t wfn[2] = { (uint8_t)want, (uint8_t)(want >> 8) };
++	e3 = sec_xfer(SEC_TOUCH_FUNCTION, wfn, 2, NULL, 0);
++	(void)sec_xfer(SEC_CLEAR_EVENTS, NULL, 0, NULL, 0);
++	e4 = sec_xfer(SEC_SENSE_ON, NULL, 0, NULL, 0);
++	printf("BLUELINE TOUCH: S6SY761 boot status %#x (err %d)%s, panel %ux%u (err %d, tx %u rx %u), "
++	    "functions %#x -> %#x (err %d/%d), sense on err %d\n", st, e0, st == SEC_APP_MODE ? "" : " NOT in app mode",
++	    sec_max_x, sec_max_y, e1, info[8], info[9], f, want, e2, e3, e4);
++	return e4 == 0;
++}
++
++static void
++sec_report(const uint8_t *ev, uint32_t *down, int *x, int *y, uint64_t *sent, uint64_t move_abs)
++{
++	unsigned eid = ev[0] & 3u, state = ev[0] >> 6;
++	int id = (int)((ev[0] >> 2) & 0xfu) - 1;
++
++	if (eid != 0 || id < 0 || id >= MAX_FINGERS) {
++		return;		/* status / gesture events, or no finger */
++	}
++	uint32_t rx = ((uint32_t)ev[1] << 4) | (ev[3] >> 4);
++	uint32_t ry = ((uint32_t)ev[2] << 4) | (ev[3] & 0xfu);
++	if (state == 1 || state == 2) {		/* press, move */
++		x[id] = (int)(sec_max_x == SEC_PANEL_W ? rx : rx * SEC_PANEL_W / sec_max_x);
++		y[id] = (int)(sec_max_y == SEC_PANEL_H ? ry : ry * SEC_PANEL_H / sec_max_y);
++		uint64_t t = mach_absolute_time();
++		if (!(*down & (1u << id)) || t - sent[id] >= move_abs) {
++			sweet_hid_touch(id, 1, x[id], y[id]);
++			sent[id] = t;
++		}
++		*down |= 1u << id;
++	} else if (state == 3 && (*down & (1u << id))) {	/* release */
++		*down &= ~(1u << id);
++		sweet_hid_touch(id, 1, x[id], y[id]);
++		sweet_hid_touch(id, 0, x[id], y[id]);
++	}
++}
++
++static void
++sec_touch_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	uint8_t buf[8 * 32];
++	uint32_t down = 0;
++	int x[MAX_FINGERS] = { 0 }, y[MAX_FINGERS] = { 0 };
++	uint64_t sent[MAX_FINGERS] = { 0 }, move_abs;
++	unsigned errors = 0, ticks = 0, logged = 0;
++
++	nanoseconds_to_absolutetime(TOUCH_MOVE_NS, &move_abs);
++	for (;;) {
++		/* the interrupt line is low while events are queued */
++		if (touch_irq_on || !(rd(east + GPIO_IO(TOUCH_IRQ)) & 1) || down || (++ticks % 10u) == 0) {
++			int err = sec_xfer(SEC_ONE_EVENT, NULL, 0, buf, 8);
++			if (!err && (buf[0] | buf[1] | buf[2] | buf[7]) != 0) {
++				unsigned more = buf[7] & 0x3fu;
++				if (more > 31u || (more && sec_xfer(SEC_ALL_EVENTS, NULL, 0, buf + 8, more * 8u))) {
++					more = 0;
++				}
++				if (logged < 8) {
++					logged++;
++					printf("BLUELINE TOUCH: event %02x %02x %02x %02x %02x %02x %02x %02x (+%u)\n",
++					    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], more);
++				}
++				for (unsigned e = 0; e <= more; e++) {
++					sec_report(buf + 8 * e, &down, x, y, sent, move_abs);
++				}
++			} else if (err && (errors++ % 500u) == 0) {
++				printf("BLUELINE TOUCH: S6SY761 event read error\n");
++			}
++		}
++		if (touch_irq_on) {
++			touch_sleep(down ? 20 : 1000);
++		} else {
++			touch_sleep(10);
++		}
++	}
++}
++
+ void
+ blueline_touch_init(void)
+ {
+@@ -678,14 +814,34 @@ blueline_touch_init(void)
+ 
+ 	static const uint8_t id_cmd[5] = { 0xfa, 0x20, 0x00, 0x00, 0x00 };
+ 	uint8_t id[4] = { 0 };
++	bool sec = false;
+ 	if (fts_xfer(id_cmd, sizeof(id_cmd), id, sizeof(id))) {
+-		printf("BLUELINE TOUCH: no answer from FTS at 0x49; touch off\n");
+-		return;
++		/* Pixel 3 XL: the S6SY761 answers only with reset (GPIO 99, north) high and its 3.3 V supply on */
++		wr(north + GPIO_IO(SEC_RESET), 2u);
++		wr(north + GPIO_CFG(SEC_RESET), 1u << 9);
++		(void)touch_power();
++		delay(100000);
++		for (int i = 0; i < 20 && !sec; i++) {
++			sec = sec_xfer(SEC_READ_ID, NULL, 0, id, 3) == 0;
++			if (!sec) {
++				delay(10000);
++			}
++		}
++		if (!sec) {
++			printf("BLUELINE TOUCH: no answer from FTS at 0x49 or S6SY761 at 0x48; touch off\n");
++			return;
++		}
++		printf("BLUELINE TOUCH: S6SY761 id %02x %02x %02x at 0x48 (bit-banged I2C)\n", id[0], id[1], id[2]);
++		if (!sec_start()) {
++			printf("BLUELINE TOUCH: S6SY761 did not start; touch off\n");
++			return;
++		}
++	} else {
++		printf("BLUELINE TOUCH: FTS chip id %02x %02x %02x %02x (bit-banged I2C)\n",
++		    id[0], id[1], id[2], id[3]);
++		(void)touch_power();
++		fts_start();
+ 	}
+-	printf("BLUELINE TOUCH: FTS chip id %02x %02x %02x %02x (bit-banged I2C)\n",
+-	    id[0], id[1], id[2], id[3]);
+-	(void)touch_power();
+-	fts_start();
+ 	int irq = 1;
+ 	(void)PE_parse_boot_argn("bluetouchirq", &irq, sizeof(irq));
+ 	if (irq) {
+@@ -694,7 +850,7 @@ blueline_touch_init(void)
+ 		touch_irq_on = sweet_spi_attach(TOUCH_IRQ_INTID, false, touch_irq, NULL);
+ 	}
+ 	printf("BLUELINE TOUCH: %s\n", touch_irq_on ? "interrupt-driven (INTID 240)" : "polling every 10 ms");
+-	if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS) {
++	if (kernel_thread_start(sec ? sec_touch_thread : touch_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+ }
