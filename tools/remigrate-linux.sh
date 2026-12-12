@@ -44,5 +44,10 @@ echo "staged apps: $(sudo ls "$work/root/private/var/staged_system_apps" | wc -l
 sudo python3 tools/iosroot-tweaks.py --only launchd "$work/root"
 sudo python3 tools/launchd-restore.py "$work/root" "$orig" com.apple.mobileassetd
 sudo python3 tools/iosroot-tweaks.py --only bluerun "$work/root"
+# The red "rdar:45025538" status bar: SpringBoard's Jindo flag off (docs/ios16-red-status-bar.md, fix B)
+sudo install -d -o 0 -g 0 -m 755 "$work/root/private/var/preferences/FeatureFlags/Domain"
+sudo install -o 0 -g 0 -m 644 tools/featureflags/SpringBoard.plist \
+	"$work/root/private/var/preferences/FeatureFlags/Domain/SpringBoard.plist"
+echo "status bar: Jindo flag off"
 sync
 echo "done: $img (flash all of it to userdata again)"

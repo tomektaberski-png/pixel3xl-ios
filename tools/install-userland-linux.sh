@@ -7,6 +7,7 @@
 #   usr/lib/bluegl.dylib, blueeagl.dylib, blueeagl-gl.dylib        GPU drawing for CoreAnimation
 #   System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver           sound (/dev/redwood-audio)
 #   usr/local/bin/bluerun, bluesh, bluectl, bluels, blueps, ...     tests and the USB shell
+# Always also: SpringBoard's Jindo feature flag off (no red status bar).
 # Files go in as root:wheel, mode as in the tar. Then iosroot-tweaks.py --only audio (the
 # Bluetooth HAL plug-in aside, VirtualAudio kept, no recorder server) and --only bluerun.
 # With OS.dmg (the IPSW's OS volume, as for remigrate-linux.sh; needs apfs-fuse), Wi-Fi too:
@@ -48,6 +49,11 @@ rm -rf audio/redwood-hal/out/RedwoodAudio.driver
 cp -R "$work/u/System/Library/Audio/Plug-Ins/HAL/RedwoodAudio.driver" audio/redwood-hal/out/
 sudo python3 tools/iosroot-tweaks.py --only audio "$work/root"
 sudo python3 tools/iosroot-tweaks.py --only bluerun "$work/root"
+# The red "rdar:45025538" status bar: SpringBoard's Jindo flag off (docs/ios16-red-status-bar.md, fix B)
+sudo install -d -o 0 -g 0 -m 755 "$work/root/private/var/preferences/FeatureFlags/Domain"
+sudo install -o 0 -g 0 -m 644 tools/featureflags/SpringBoard.plist \
+	"$work/root/private/var/preferences/FeatureFlags/Domain/SpringBoard.plist"
+echo "status bar: Jindo flag off"
 
 if [ -n "$os" ]; then
 	# apfs-fuse only parses UDIF when the name ends in .dmg
