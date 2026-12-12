@@ -1,0 +1,24 @@
+Pixel 3 XL: let the DPU scale iOS's buffer up to the panel (zero-copy flip).
+
+bd_plan_fit only accepted a buffer taller than the panel (the Pixel 3's
+1125x2250 shrunk onto 1080x2160). The XL's 1125x2313 canvas is smaller
+than the 1440x2960 panel, so the flip was refused with "nothing to fit"
+and every frame went through the CPU copy. The plan's arithmetic already
+works both ways (QSEED3 phase steps below 1.0 upscale; fit_w = 1439 of
+1440 columns at 2313 rows, 1367 at 2436), so refuse only a buffer that
+already is the panel's size.
+
+diff --git a/iokit/Kernel/arm/BlueDPU.cpp b/iokit/Kernel/arm/BlueDPU.cpp
+index 196319a..5aa6a13 100644
+--- a/iokit/Kernel/arm/BlueDPU.cpp
++++ b/iokit/Kernel/arm/BlueDPU.cpp
+@@ -960,7 +960,8 @@ bd_plan_fit(const struct bd_state *st, uint32_t lw, uint32_t lh, uint32_t stride
+ 		    st->ctl, st->pp, st->nsrc, st->intf);
+ 		return why;
+ 	}
+-	if (lh <= bd_h || stride < lw * 4 || (stride & 15) || lw > 4096 || lh > 4096) {
++	/* Pixel 3: 1125x2250 down to 1080x2160; Pixel 3 XL: 1125x2313 (or 2436) up to 1440x2960 */
++	if ((lw == bd_w && lh == bd_h) || stride < lw * 4 || (stride & 15) || lw > 4096 || lh > 4096) {
+ 		snprintf(why, sizeof(why), "buffer %ux%u stride %u: nothing to fit to %ux%u", lw, lh, stride, bd_w, bd_h);
+ 		return why;
+ 	}
