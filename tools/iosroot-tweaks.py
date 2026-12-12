@@ -4,6 +4,7 @@
   sudo tools/iosroot-tweaks.py MOUNTED_ROOT
   sudo tools/iosroot-tweaks.py --only bluerun MOUNTED_ROOT   (just that change)
   sudo tools/iosroot-tweaks.py --only launchd MOUNTED_ROOT   (just the launchd jobs; remigrate.sh)
+  sudo tools/iosroot-tweaks.py --only audio MOUNTED_ROOT     (just audio/media; install-userland-linux.sh)
 
 Idempotent; run as root (files keep their owners). What each change is for
 (findings from ios-sweet's bring-up on the same iOS build, see their
@@ -217,7 +218,7 @@ def audio_media(root):
 def main():
     args = sys.argv[1:]
     only = None
-    if len(args) == 3 and args[0] == '--only' and args[1] in ('bluerun', 'launchd'):
+    if len(args) == 3 and args[0] == '--only' and args[1] in ('bluerun', 'launchd', 'audio'):
         only, args = args[1], args[2:]
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
@@ -229,6 +230,9 @@ def main():
         return
     if only == 'launchd':
         launchd_jobs(root)
+        return
+    if only == 'audio':
+        audio_media(root)
         return
     launchd_jobs(root)
     bluerun_job(root)
