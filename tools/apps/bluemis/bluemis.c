@@ -66,7 +66,39 @@ be32(const uint8_t *p)
 	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
-/* Signing info from the binary's own LC_CODE_SIGNATURE (thin arm64 only). NULL if none. */
+/*
+ * The arm64 slice of a fat (universal) binary: arm64 before arm64e, as the
+ * phone (A-less, plain arm64) runs it. Sets *base and *size; false if none.
+ */
+static bool
+arm64_slice(const uint8_t *f, uint64_t len, const uint8_t **base, uint64_t *size)
+{
+	uint32_t magic = be32(f);
+	if (magic != 0xcafebabe && magic != 0xcafebabf)
+		return false;
+	bool wide = magic == 0xcafebabf;
+	uint32_t n = be32(f + 4), step = wide ? 32 : 20;
+	int best = -1;
+	uint64_t boff = 0, bsz = 0;
+	for (uint32_t i = 0; i < n && i < 32 && 8 + (uint64_t)(i + 1) * step <= len; i++) {
+		const uint8_t *a = f + 8 + i * step;
+		uint32_t cpu = be32(a), sub = be32(a + 4) & 0xff;
+		uint64_t off = wide ? ((uint64_t)be32(a + 8) << 32 | be32(a + 12)) : be32(a + 8);
+		uint64_t sz = wide ? ((uint64_t)be32(a + 16) << 32 | be32(a + 20)) : be32(a + 12);
+		if (cpu != 0x0100000c || off + sz > len || sz < sizeof(struct mach_header_64))
+			continue;
+		int rank = sub == 2 ? 1 : 2;    /* CPU_SUBTYPE_ARM64E = 2 */
+		if (rank > best)
+			best = rank, boff = off, bsz = sz;
+	}
+	if (best < 0)
+		return false;
+	*base = f + boff;
+	*size = bsz;
+	return true;
+}
+
+/* Signing info from the binary's own LC_CODE_SIGNATURE (thin arm64, or its slice of a fat one). NULL if none. */
 static CFMutableDictionaryRef
 info_from_binary(const char *bin)
 {
@@ -80,24 +112,34 @@ info_from_binary(const char *bin)
 		LOG("can't read %s\n", bin);
 		goto out;
 	}
-	const struct mach_header_64 *mh = (const void *)f;
+	const uint8_t *base = f;
+	uint64_t size = (uint64_t)st.st_size;
+	if (arm64_slice(f, size, &base, &size))
+		LOG("%s: fat, using the arm64 slice at %lu\n", bin, (unsigned long)(base - f));
+	const struct mach_header_64 *mh = (const void *)base;
 	if (mh->magic != MH_MAGIC_64) {
-		LOG("%s: not a thin 64-bit Mach-O (magic 0x%x)\n", bin, mh->magic);
+		LOG("%s: not a 64-bit Mach-O (magic 0x%x)\n", bin, mh->magic);
 		goto out;
 	}
-	const uint8_t *lc = f + sizeof(*mh), *end = lc + mh->sizeofcmds;
+	const uint8_t *lc = base + sizeof(*mh), *end = lc + mh->sizeofcmds;
+	if (sizeof(*mh) + (uint64_t)mh->sizeofcmds > size) {
+		LOG("%s: load commands past the end\n", bin);
+		goto out;
+	}
 	const struct linkedit_data_command *cs = NULL;
 	for (uint32_t i = 0; i < mh->ncmds && lc + sizeof(struct load_command) <= end; i++) {
 		const struct load_command *l = (const void *)lc;
 		if (l->cmd == LC_CODE_SIGNATURE)
 			cs = (const void *)lc;
+		if (l->cmdsize == 0)
+			break;
 		lc += l->cmdsize;
 	}
-	if (cs == NULL || (uint64_t)cs->dataoff + cs->datasize > (uint64_t)st.st_size) {
+	if (cs == NULL || (uint64_t)cs->dataoff + cs->datasize > size) {
 		LOG("%s: no code signature\n", bin);
 		goto out;
 	}
-	const uint8_t *sb = f + cs->dataoff;
+	const uint8_t *sb = base + cs->dataoff;
 	if (be32(sb) != 0xfade0cc0) {
 		LOG("%s: bad SuperBlob\n", bin);
 		goto out;
