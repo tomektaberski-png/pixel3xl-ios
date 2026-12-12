@@ -21,7 +21,13 @@ jobs:
   build:
     # The scripts name Xcode 15.4 (the author's Mac); macos-14 runners are gone, so
     # macos-15's oldest Xcode (16.0), as xnu.yml. Everything is built for iOS 16.0.
-    runs-on: macos-15
+    # Both runner pools at once: the arm64 pool is often queued for a long time, and the
+    # output (iOS arm64) is the same from either; use whichever artifact comes first.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -91,5 +97,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ios-userland
+          name: ios-userland-${{ matrix.runner }}
           path: ios-userland.tar
