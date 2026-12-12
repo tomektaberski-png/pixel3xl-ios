@@ -1,0 +1,85 @@
+SweetFramebuffer: vsync ticks on absolute 60 Hz deadlines.
+
+The vsync timer re-armed itself 16667 us after each run, so the handler's
+latency added up: the Pixel 3 XL logged 285 ticks per 5 s (57 Hz). iOS paces
+its frames by these ticks; a 57 Hz clock against the 60 Hz panel slides across
+the flip latch about three times a second, a missed frame each time (runs of
+30-58 fps, gaps of 60-100 ms). Each tick now has an absolute deadline one
+period after the previous one (wakeAtTime, no leeway); after a stall longer
+than a period it restarts from now. sweetfb_vsync_abs=0 restores the old timer.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7402c70..bceb89c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -153,8 +153,12 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	IOWorkLoop         *fWorkLoop;
+ 	IOTimerEventSource *fVsync;
+ 	uint64_t            fVsyncCount;
++	uint64_t            fVsyncNext;     /* 0996: next deadline (mach_absolute_time) */
++	uint64_t            fVsyncPeriod;   /* 0996: 1/60 s in mach_absolute_time units */
++	bool                fVsyncAbs;      /* 0996: absolute deadlines (sweetfb_vsync_abs=0: off) */
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	void armVsync(IOTimerEventSource *t);
+ 
+ public:
+ 	uint64_t      fPhys;
+@@ -350,7 +354,22 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+-	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
++	{
++		/*
++		 * 0996: the vsync timer used to re-arm itself 16667 us after each run, so the
++		 * handler's latency added up: 285 ticks in 5 s (57 Hz) on the Pixel 3 XL. iOS
++		 * paces frames by these ticks, and a 57 Hz clock against the 60 Hz panel
++		 * slides across its latch every ~1/3 s: a missed frame each time. Now every
++		 * tick has an absolute deadline one period after the previous deadline.
++		 */
++		int abs_on = 1;
++		PE_parse_boot_argn("sweetfb_vsync_abs", &abs_on, sizeof(abs_on));
++		fVsyncAbs = abs_on != 0;
++		nanoseconds_to_absolutetime(16666667ULL, &fVsyncPeriod);
++		fVsyncNext = 0;
++		IOLog("SWEET FB: vsync %s\n", fVsyncAbs ? "on absolute 60 Hz deadlines (0996)" : "relative 16667 us timer");
++	}
++	armVsync(fVsync);
+ 	powerStart();
+ 	blue_bl_start(this);
+ 	blue_dpu_start(fPhys, fWidth, fHeight, fRowBytes, fPixels, fLogicalW, fLogicalH);
+@@ -443,7 +462,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			/* One more vsync for autorefresh to send the black frame. */
+ 			fb->panelSleep();
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		fb->armVsync(sender);
+ 		return;
+ 	}
+ 	if (fb->fPanelAsleep) {
+@@ -494,7 +513,23 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		IOLockUnlock(fb->fPresentLock);
+ 	}
+ 	blue_bl_tick(fb->fFlip ? fb->fPresentLock : NULL);
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	fb->armVsync(sender);
++}
++
++/* 0996: the next tick one period after the last deadline; after a stall of more than a period, from now. */
++void
++AppleCLCD::armVsync(IOTimerEventSource *t)
++{
++	if (!fVsyncAbs) {
++		t->setTimeoutUS(SWEET_FB_VSYNC_US);
++		return;
++	}
++	uint64_t now = mach_absolute_time();
++	if (fVsyncNext == 0 || fVsyncNext + fVsyncPeriod < now) {
++		fVsyncNext = now;
++	}
++	fVsyncNext += fVsyncPeriod;
++	t->wakeAtTime(kIOTimeOptionsWithLeeway, fVsyncNext, 0);
+ }
+ 
+ IOReturn
