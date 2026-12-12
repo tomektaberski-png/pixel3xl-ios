@@ -60,7 +60,7 @@ leaves it out; or a .mdt path. Only the pinned SHA-256 is accepted.
 """
 import argparse
 
-CANVAS = (1125, 2250)        # --canvas
+CANVAS = (1125, 2313)        # --canvas
 import hashlib
 import os
 import struct
@@ -225,9 +225,9 @@ DRAM_SIZE = 0x17e000000 - DRAM_BASE		# RAM ends at 0x17e0a0000
 # serial setup treats a zero SoC base as "no SoC".
 SOC_BASE = 0x01000000
 
-FB, FB_W, FB_H = 0x9d400000, 1080, 2160
+FB, FB_W, FB_H = 0x9d400000, 1440, 2960		# Pixel 3 XL s6e3ha8
 FB_STRIDE = FB_W * 4
-FB_SIZE = 0x900000				# 1080*2160*4 = 0x8e6200, rounded up
+FB_SIZE = 0x1044000				# 1440*2960*4 = 0x1042000, rounded up to 16K
 
 PHONE = dict(gicd=0x17a00000, gicr=0x17a60000, timebase=19200000,
              vtimer=19)			# Qualcomm PPI 3 = INTID 19
@@ -399,8 +399,8 @@ def build(qemu=False, cpus=1, seed=None, ufs=False, iphone=None, gpu_fw=None, sq
         # watchdogd: no PMU to report boot stages to.
         arm_io.children.append(node('wdt', {'no-pmu': u32(1)}))
         # IOMobileFramebuffer counts these; canvas = what iOS draws: the
-        # iPhone X's width at the Pixel's 2:1 (1125x2250, patch 0184), which
-        # the kernel scales by 0.96 to the 1080x2160 panel.
+        # iPhone X's width at the XL panel's ratio (1125x2313 = 375x771
+        # points, patch 0991), which the kernel scales by 1.28 to 1440x2960.
         arm_io.children.append(node('disp0', {
             'device_type': strs('display-subsystem'),
             'compatible': strs('sweet,display'),
@@ -474,10 +474,10 @@ if __name__ == '__main__':
                     help='add /blueline-wlan: DIR/wlanmdsp.mbn and DIR/bdwlan-blueline.bin (from vendor /firmware)')
     ap.add_argument('--haptic-fw', metavar='DIR',
                     help='add /blueline-haptic "wmfw" + "wavetable" from DIR/cs40l20.wmfw, cs40l20.bin')
-    ap.add_argument('--canvas', default='1125x2250', metavar='WxH',
-                    help="the display iOS draws (disp0 canvas): 1125x2250 = the X's width at 2:1 (default, as "
-                         "the kernel since 0184), 1125x2436 = iPhone X (with bluefb_canvas_h=2436), "
-                         "1080x2160 = the Pixel's own panel (with sweetfb_native=1)")
+    ap.add_argument('--canvas', default='1125x2313', metavar='WxH',
+                    help="the display iOS draws (disp0 canvas): 1125x2313 = the X's width at the XL panel's "
+                         "ratio (default, as the kernel since 0991), 1125x2436 = iPhone X (with "
+                         "bluefb_canvas_h=2436), 1440x2960 = the XL's own panel (with sweetfb_native=1)")
     ap.add_argument('--dump', action='store_true')
     a = ap.parse_args()
     CANVAS = tuple(int(v) for v in a.canvas.lower().split('x'))

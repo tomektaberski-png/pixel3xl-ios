@@ -19,12 +19,12 @@ python3 ../tools/mkpayload.py out/testkernel out/qemu.adt out/testpayload.bin --
 EXTRA_CFLAGS=-DQEMU ./build.sh out/testpayload.bin >/dev/null
 rm -f out/qemu-fb.raw
 # 6 GiB of RAM from 0x40000000 covers the framebuffer and the kernel RAM.
-{ sleep 6; printf 'pmemsave 0x9d400000 9331200 out/qemu-fb.raw\ninfo registers\nquit\n'; } |
+{ sleep 6; printf 'pmemsave 0x9d400000 17049600 out/qemu-fb.raw\ninfo registers\nquit\n'; } |
 	qemu-system-aarch64 -machine virt,gic-version=3 -cpu cortex-a55 -m 6G -kernel out/Image \
 		-display none -monitor stdio -serial null | grep -a ' PC=' || true
 python3 - out/qemu-fb.raw out/qemu-fb.png <<'EOF'
 import struct, sys, zlib
-w, h = 1080, 2160
+w, h = 1440, 2960
 d = open(sys.argv[1], 'rb').read()
 rows = []
 for y in range(0, h, 2):

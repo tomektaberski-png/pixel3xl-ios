@@ -2,13 +2,13 @@
 #include <stdint.h>
 
 /*
- * Bootloader framebuffer on the Pixel 3: reserved-memory
- * cont_splash_region@9d400000 (downstream and mainline DT), 1080x2160,
- * a8r8g8b8, stride 1080*4 (mainline sdm845-google-blueline.dts).
+ * Bootloader framebuffer on the Pixel 3 XL (crosshatch): reserved-memory
+ * cont_splash_region@9d400000 (0x2400000 bytes, LineageOS boot.img DT),
+ * s6e3ha8 panel 1440x2960 (crosshatch dtbo), a8r8g8b8, stride 1440*4.
  */
 #define FB_BASE		0x9d400000UL
-#define FB_W		1080
-#define FB_H		2160
+#define FB_W		1440
+#define FB_H		2960
 #define FB_STRIDE	(FB_W * 4)
 
 #define C_BLACK		0xff000000U
@@ -20,7 +20,7 @@
 #define C_GREY		0xff808080U
 #define C_PANIC		0xff0000a0U
 
-/* Text grid: 8x16 glyphs drawn at 2x -> 16x32 cells, 64 columns x 66 rows. */
+/* Text grid: 8x16 glyphs drawn at 2x -> 16x32 cells, 86 columns x 90 rows. */
 #define CON_SCALE	2
 #define CON_CW		(8 * CON_SCALE)
 #define CON_CH		(16 * CON_SCALE)

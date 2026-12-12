@@ -56,7 +56,7 @@ void test_main(struct boot_args *ba)
 		nz |= zeroed[i];
 	bad[5] = nz != 0;
 	bad[6] = ba->topOfKernelData < (uint64_t)ba + 0x4000;
-	bad[7] = ba->Video.v_width != 1080 || ba->Video.v_height != 2160;
+	bad[7] = ba->Video.v_width != 1440 || ba->Video.v_height != 2960;
 
 	int fails = 0;
 	for (int i = 0; i < 8; i++)
