@@ -1,0 +1,120 @@
+Pixel 3 XL: run the GPU-submitting threads (backboardd's render thread) on Gold.
+
+mkadt.py describes the eight cores as one SMP cluster, so the scheduler put
+backboardd's render thread mostly on Silver (A55, <= 1.77 GHz). On the XL,
+busy frames took a median 16.3 ms (p90 28 ms; about half CPU: CoreAnimation
+and Mesa's command stream, half the GPU), while Gold sat at 825 MHz and 5-20%
+busy. The first time a thread submits GPU work it is now bound to a Gold core
+(7, 6, 5, 4 in turn), once, at most 16 threads per boot; bluegpu_gold=0 turns
+it off.
+
+diff --git a/bsd/dev/blueline_gpu.c b/bsd/dev/blueline_gpu.c
+index dcf187e..8669d27 100644
+--- a/bsd/dev/blueline_gpu.c
++++ b/bsd/dev/blueline_gpu.c
+@@ -457,6 +457,7 @@
+ #include <kern/locks.h>			/* blue_gpu_ring_lock (0153) */
+ #include "blueline_gpu_core.h"		/* 0153: the GPU user interface's view of this file */
+ #include <kern/sched_prim.h>		/* assert_wait_deadline, clear_wait (0151) */
++#include <sys/proc.h>			/* proc_selfname (0995) */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void ml_io_unmap(vm_offset_t, vm_size_t);	/* osfmk/arm64/machine_routines.c */
+@@ -6767,4 +6768,67 @@ blueline_gpu_probe(void)
+ 	}
+ 	thread_deallocate(th);
+ }
++
++/*
++ * 0995: Gold for the threads that submit GPU work.
++ *
++ * mkadt.py describes the eight cores as one SMP cluster (cluster-type 0), so the
++ * scheduler puts backboardd's render thread on whichever core is free, mostly a
++ * Silver one (A55 at <= 1.77 GHz). That thread does the CPU half of every frame
++ * (CoreAnimation's layer tree, Mesa building the command stream): on the Pixel 3 XL
++ * a busy frame took a median 16.3 ms, half of them over one 60 Hz refresh. The first
++ * time a thread submits, it is bound to a Gold core (A75 at <= 2.65 GHz), 7, 6, 5, 4
++ * in turn, and stays there. At most BG_GOLD_MAX threads are bound in a boot.
++ */
++#define BG_GOLD_MAX	16
++#define BG_GOLD_FIRST	4	/* CPUs 4-7: the Gold cluster (blueline_cpufreq.c cluster 1) */
++#define BG_GOLD_N	4
++extern processor_t thread_bind(processor_t);
++extern processor_t cpu_to_processor(int);
++static LCK_GRP_DECLARE(bg_gold_grp, "blue_gpu_gold");
++static LCK_MTX_DECLARE(bg_gold_lock, &bg_gold_grp);
++static uint64_t bg_gold_tid[BG_GOLD_MAX];
++static uint32_t bg_gold_n;
++static int bg_gold_on = -1;
++
++void
++blue_gpu_core_gold_bind(void)
++{
++	if (bg_gold_on < 0) {
++		int on = 1;
++		(void)PE_parse_boot_argn("bluegpu_gold", &on, sizeof(on));
++		bg_gold_on = on ? 1 : 0;
++	}
++	if (!bg_gold_on) {
++		return;
++	}
++	uint64_t tid = thread_tid(current_thread());
++	uint32_t k;
++	lck_mtx_lock(&bg_gold_lock);
++	for (k = 0; k < bg_gold_n; k++) {
++		if (bg_gold_tid[k] == tid) {
++			lck_mtx_unlock(&bg_gold_lock);
++			return;
++		}
++	}
++	if (bg_gold_n >= BG_GOLD_MAX) {
++		lck_mtx_unlock(&bg_gold_lock);
++		return;
++	}
++	k = bg_gold_n;
++	bg_gold_tid[bg_gold_n++] = tid;
++	lck_mtx_unlock(&bg_gold_lock);
++
++	int cpu = BG_GOLD_FIRST + BG_GOLD_N - 1 - (int)(k % BG_GOLD_N);
++	processor_t p = cpu_to_processor(cpu);
++	if (p == NULL) {
++		return;
++	}
++	(void)thread_bind(p);
++	(void)thread_block(THREAD_CONTINUE_NULL);	/* move there now */
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	printf("BLUELINE GPU: thread %llu of %s submits GPU work: bound to CPU %d (Gold, bluegpu_gold=0 turns it off)\n",
++	    (unsigned long long)tid, name, cpu);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/blueline_gpu_core.h b/bsd/dev/blueline_gpu_core.h
+index f95dceb..3f3225c 100644
+--- a/bsd/dev/blueline_gpu_core.h
++++ b/bsd/dev/blueline_gpu_core.h
+@@ -92,6 +92,13 @@ void blue_gpu_uapi_start(void);                 /* from the bring-up thread once
+ void blue_gpu_uapi_fence_signal(void);          /* from 0151's rs_irq: a CACHE_FLUSH_TS interrupt */
+ void blue_gpu_uapi_reset(void);                 /* from rs_recover after a 0151 recovery: all user fences retired */
+ 
++/*
++ * 0995: bind the calling thread (one that submits GPU work: backboardd's render thread) to a
++ * Gold core the first time it calls, so the CPU half of each frame runs on the fast cluster.
++ * bluegpu_gold=0 turns it off. Thread context only.
++ */
++void     blue_gpu_core_gold_bind(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/BlueGPUUserClient.cpp b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+index 977a19a..2a74e3c 100644
+--- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
++++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+@@ -1154,6 +1154,7 @@ bg_submit_user(BGCtx *c, struct blue_gpu_submit *a)
+ 	if (a->nr_cmds == 0 || a->nr_cmds > BLUE_GPU_CORE_MAX_IBS || a->nr_bos > BG_MAX_SUBMIT_BOS) {
+ 		return kIOReturnBadArgument;
+ 	}
++	blue_gpu_core_gold_bind();	/* 0995: the submitting thread to a Gold core, once */
+ 	size_t bl = sizeof(struct blue_gpu_submit_bo) * a->nr_bos, cl = sizeof(struct blue_gpu_submit_cmd) * a->nr_cmds;
+ 	struct blue_gpu_submit_bo *bos = bl ? (struct blue_gpu_submit_bo *)IOMallocData(bl) : NULL;
+ 	struct blue_gpu_submit_cmd *cmds = (struct blue_gpu_submit_cmd *)IOMallocData(cl);
