@@ -102,6 +102,7 @@ int bluedrm_user_memory(int fd, const void *address, uint64_t size, uint32_t *ha
  * hakios_drm_host_surface), asked by Turnip; 0: not a surface of ours */
 void bluedrm_host_surface(const void *base, uint64_t size, uint32_t surface);
 uint32_t bluedrm_host_surface_at(const void *base, uint64_t size);
+void hakios_drm_host_surface(const void *base, uint64_t size, uint32_t surface);
 /* the pages drmPrimeFDToHandle(fd, -1, ...) imports next on this thread (BLUE_GPU_SEL_USERPTR); NULL: none */
 void bluedrm_prime_user_memory(const void *address, uint64_t size);
 
