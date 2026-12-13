@@ -11,6 +11,11 @@ name: ios-userland
 
 on:
   workflow_dispatch:
+    inputs:
+      runners:
+        description: 'JSON list of runner pools, e.g. ["macos-15","macos-26"]'
+        required: false
+        default: '["macos-15","macos-15-intel","macos-26"]'
   push:
     paths:
       - 'gpu/**'
@@ -27,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel, macos-26]
+        runner: ${{ fromJSON(inputs.runners || '["macos-15","macos-15-intel","macos-26"]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
