@@ -3,7 +3,7 @@
  * (kernel 0998 bluetweaks -> ElleKit's libinjector -> this tweak -> a hook).
  *
  * Loaded into SpringBoard (bluetweaktest.plist). Hooks getloadavg() in libsystem
- * with ElleKit's MSHookFunction (found with dlsym, so nothing links against
+ * with ElleKit's MSHookFunction (dlopen of libsubstrate, so nothing links against
  * ElleKit); the hook changes only the call with nelem == 12345, every other
  * call goes to the original. Then calls it that way and appends one line to
  * /var/mobile/bluetweaktest.log:
@@ -35,8 +35,10 @@ bluetweaktest_init(void)
 {
 	const char *name = getprogname();
 
-	void (*hook)(void *, void *, void **) =
-	    (void (*)(void *, void *, void **))dlsym(RTLD_DEFAULT, "MSHookFunction");
+	/* real tweaks link CydiaSubstrate; this one opens it, so it builds without ElleKit's headers */
+	void *substrate = dlopen("/var/jb/usr/lib/libsubstrate.dylib", RTLD_NOW);
+	void (*hook)(void *, void *, void **) = (void (*)(void *, void *, void **))dlsym(
+	    substrate != NULL ? substrate : RTLD_DEFAULT, "MSHookFunction");
 	void *target = dlsym(RTLD_DEFAULT, "getloadavg");
 	const char *result;
 	if (hook == NULL) {
