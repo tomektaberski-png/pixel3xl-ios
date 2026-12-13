@@ -75,8 +75,8 @@ debug = 1
 lto = "${LTO:-thin}"
 codegen-units = ${CGU:-16}
 EOF
-# metal2vulkan's own lock file pins the dependencies both share
-[ -f "$B/Cargo.lock" ] || cp "$M2V/Cargo.lock" "$B/Cargo.lock"
+# metal2vulkan's own lock file (where it has one) pins the dependencies both share
+[ -f "$B/Cargo.lock" ] || [ ! -f "$M2V/Cargo.lock" ] || cp "$M2V/Cargo.lock" "$B/Cargo.lock"
 RUNTIME_ID=$(printf '%s\n%s\n' "$M2V_REV" "$(cat "$AM"/bridge/patches/*.patch | shasum -a 256)" | shasum -a 256 | cut -c1-32)
 (
 	cd "$B"
