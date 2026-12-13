@@ -110,7 +110,7 @@ xcrun -sdk iphoneos metallib "$B/shaders.air" -o "$O/shaders.metallib"
 (cd "$O" && xxd -i shaders.metallib) > "$B/metal_triangle_lib.h"
 log "metal-triangle"
 "${CXX[@]}" -O2 -std=c++17 -fobjc-arc -I "$B" -x objective-c++ "$H/test/metal-triangle.mm" \
-	"$O/bluemetal-unstripped.dylib" -framework Foundation -framework Metal -o "$O/metal-triangle"
+	-x none "$O/bluemetal-unstripped.dylib" -framework Foundation -framework Metal -o "$O/metal-triangle"
 codesign -f -s - "$O/metal-triangle"
 
 # ---- checks ------------------------------------------------------------------------------
