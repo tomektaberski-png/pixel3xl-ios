@@ -48,7 +48,7 @@ for line in open(a.samples, errors='replace'):
     elif p[0] == 'S' and len(p) >= 6:
         addrs = [int(x, 16) for x in p[4:]]
         stacks.append((p[2], p[3] == 'R', addrs[:1] + [x for x in addrs[1:] if x]))
-    elif p[0] == 'Y' and len(p) >= 5:
+    elif p[0] == 'Y' and len(p) >= 5 and p[1] != 'bluesample:':
         exported[int(p[1], 16)] = (int(p[2], 16), p[3], p[-1])
 images.sort()
 ibases = [b for b, _ in images]

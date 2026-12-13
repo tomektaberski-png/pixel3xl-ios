@@ -967,7 +967,7 @@ new file mode 100644
 index 000000000..a13f02441
 --- /dev/null
 +++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
-@@ -0,0 +1,1783 @@
+@@ -0,0 +1,1787 @@
 +/*
 + * blueline (Pixel 3, SDM845, Adreno 630): the GPU user interface, patch
 + * 0153. The IOService "BlueGPU" and its IOUserClient speak Linux drm/msm
@@ -1048,6 +1048,9 @@ index 000000000..a13f02441
 +#define BG_MAX_SUBMIT_BOS       4096u
 +#define BG_MAX_BO               (256ull << 20)
 +#define BG_POLL_US              200u
++/* a user fence wait's fallback step: the GPU's interrupt (blue_gpu_uapi_fence_signal) is what wakes it; 200 us woke a
++ * waiting thread 5000 times a second (15% of backboardd's CPU under Metal). Boot-arg bluegpu_wait_us. */
++static uint32_t bg_wait_us = 2000;
 +#define BG_RING_WAIT_MS         50u             /* a full ring: wait this long, then kIOReturnBusy */
 +#define BG_SURF_RECLEAN_NS      4000000ull      /* HakiOS: re-clean an unchanged surface after 4 ms */
 +#define BG_SURF_SEED            0xc             /* SweetSurface.cpp SWEET_SURFACE_STATE_SEED */
@@ -1201,7 +1204,7 @@ index 000000000..a13f02441
 +			ret = late;
 +			break;
 +		}
-+		uint64_t step = MIN(deadline_ns - now, (uint64_t)BG_POLL_US * 1000ull), abs;
++		uint64_t step = MIN(deadline_ns - now, (uint64_t)bg_wait_us * 1000ull), abs;
 +		nanoseconds_to_absolutetime(step, &abs);
 +		waited = true;
 +		if (IOLockSleepDeadline(g.lock, &g.wake, mach_absolute_time() + abs, THREAD_ABORTSAFE) == THREAD_INTERRUPTED) {
@@ -2680,6 +2683,7 @@ index 000000000..a13f02441
 +	(void)PE_parse_boot_argn("bluegpu_uapi", &on, sizeof(on));
 +	g.hang_ms = 1000;
 +	(void)PE_parse_boot_argn("bluegpu_uapi_hang_ms", &g.hang_ms, sizeof(g.hang_ms));
++	(void)PE_parse_boot_argn("bluegpu_wait_us", &bg_wait_us, sizeof(bg_wait_us));
 +	if (g.hang_ms < 100 || g.hang_ms > 10000) {
 +		g.hang_ms = 1000;
 +	}
