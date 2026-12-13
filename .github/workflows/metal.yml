@@ -38,9 +38,13 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          rustup toolchain install "$RUST" --profile minimal --target aarch64-apple-ios
-          brew install llvm
-          echo "LLVM_AS=$(brew --prefix llvm)/bin/llvm-as" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST" --profile minimal --target aarch64-apple-ios --component llvm-tools
+          # llvm-as from Rust's own llvm-tools: Homebrew has no bottles for Intel macOS any more and builds
+          # cmake and LLVM from source there (an hour); brew's LLVM only where nothing else has one
+          AS=$(find "$(rustc +"$RUST" --print sysroot)/lib/rustlib" -name llvm-as -type f | head -1)
+          if [ -z "$AS" ]; then brew install llvm; AS=$(brew --prefix llvm)/bin/llvm-as; fi
+          "$AS" --version | head -2
+          echo "LLVM_AS=$AS" >> "$GITHUB_ENV"
           xcrun -sdk iphoneos metal --version || xcodebuild -downloadComponent MetalToolchain
           xcrun -sdk iphoneos metal --version
           xcrun --sdk iphoneos --show-sdk-path
