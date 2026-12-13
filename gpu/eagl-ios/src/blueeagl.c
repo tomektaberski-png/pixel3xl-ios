@@ -86,6 +86,11 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define BLUEGPU_SERVICE         "BlueGPU"                       /* mesa-ios blue_gpu_uapi.h BLUE_GPU_SERVICE */
 #define GL_LIBRARY              "blueeagl-gl.dylib"
 #define KILL_FILE               "/var/mobile/blueeagl.off"
+/* present: the window server gets our Metal device (bluemetal.dylib) instead of EAGL (see metal_mode()) */
+#define METAL_FILE              "/var/mobile/blueeagl.metal"
+#define METAL_LIBRARY           "/usr/lib/bluemetal.dylib"
+#define METAL_VULKAN            "/usr/lib/bluevk.dylib"
+#define METAL_CACHE             "/private/var/mobile/Library/Caches/bluemetal"
 #define STARTS_FILE             "/var/mobile/blueeagl.starts"
 
 /* ---- QuartzCore 16.7.16 (20H392, iPhone X), unslid; stage6f-research.md 2.4 ------------------- */
@@ -426,6 +431,79 @@ ca_environment(void)
 	}
 }
 
+/*
+ * Metal mode (file /var/mobile/blueeagl.metal, or boot-arg blueeagl_metal=1): CoreAnimation's window server
+ * makes a Metal context before an OpenGL ES one (CA::OGL::MetalContext, 20H392), and asks Metal for its device
+ * with MTLCreateSystemDefaultDevice. Here our device -- UniXNU's AdrenoMetal frontend over metal2vulkan and Turnip,
+ * gpu/metal/ -- is opened and given to Metal with its own MTLAddDevice before the server starts, after a first look
+ * at the devices (MTLAddDevice asserts until Metal has made its device array; metal-register found that). No EAGL:
+ * the GL library is not loaded. Any failure leaves CoreAnimation to make what it can (the software renderer).
+ */
+static unsigned metal_missing_said;
+
+static void
+metal_missing(const char *cls, const char *sel)
+{
+	if (metal_missing_said++ < 64) {
+		say("metal: not implemented: [%s %s]\n", cls, sel);
+	}
+}
+
+static int
+metal_mode(void)
+{
+	const char *argument = blog_bootarg("blueeagl_metal");
+
+	return (argument != NULL && argument[0] == '1') || access(METAL_FILE, F_OK) == 0;
+}
+
+static int
+metal_device(void)
+{
+	void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW | RTLD_GLOBAL);
+	void *bridge;
+	void *(*create)(void);
+	void (*add)(void *);
+	void *(*open_device)(const char *, const char *, uint64_t, void (*)(const char *, const char *));
+	uint64_t (*first_problem)(char *, size_t);
+	void *device, *before, *after;
+
+	create = metal != NULL ? (void *(*)(void))dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
+	add = metal != NULL ? (void (*)(void *))dlsym(metal, "MTLAddDevice") : NULL;
+	if (create == NULL || add == NULL) {
+		say("metal: OFF: Metal has no MTLCreateSystemDefaultDevice/MTLAddDevice\n");
+		return 0;
+	}
+	if ((bridge = dlopen(METAL_LIBRARY, RTLD_NOW | RTLD_GLOBAL)) == NULL) {
+		say("metal: OFF: %s\n", dlerror());
+		return 0;
+	}
+	open_device = (void *(*)(const char *, const char *, uint64_t, void (*)(const char *, const char *)))dlsym(bridge,
+	    "native_bridge_metal_open");
+	first_problem = (uint64_t (*)(char *, size_t))dlsym(bridge, "native_bridge_metal_first_problem");
+	if (open_device == NULL) {
+		say("metal: OFF: no native_bridge_metal_open in " METAL_LIBRARY "\n");
+		return 0;
+	}
+	mkdir("/private/var/mobile/Library/Caches", 0755);
+	mkdir(METAL_CACHE, 0755);
+	if ((device = open_device(METAL_VULKAN, METAL_CACHE, 1, metal_missing)) == NULL) {
+		char text[512] = "";
+
+		if (first_problem != NULL) {
+			first_problem(text, sizeof(text));
+		}
+		say("metal: OFF: no device: %s\n", text);
+		return 0;
+	}
+	before = create();                      /* (Metal's device array made: none found) */
+	add(device);
+	after = create();
+	say("metal: device %p registered (default before %p, now %p: %s)\n", device, before, after,
+	    after == device ? "ours" : "NOT ours");
+	return after == device;
+}
+
 /* The GL library: beside this one (dladdr), or $BLUEEAGL_GL */
 static void *
 load_gl(void)
@@ -499,6 +577,17 @@ blueeagl_init(void)
 		ca_environment();
 		compile_shaders_said = strstr(blog_bootargs(), "glcompile=1") != NULL;
 		watch_for_faults();
+	}
+	if (window_server && metal_mode()) {
+		metal_device();
+		if (cache != NULL) {
+			/* only the server's renderer hooks (they log whether it has an accelerated one); no GL */
+			orig_renderer = replace_virtual("renderer", VSLOT(VT_EAGL_SERVER, 0x1a0), EXPECT_RENDERER, my_renderer);
+			orig_render_update = replace_virtual("render_update", VSLOT(VT_EAGL_SERVER, 0x178), EXPECT_RENDER_UPDATE,
+			    my_render_update);
+		}
+		say("ON in %s: Metal mode (" METAL_FILE "), no EAGL\n", name);
+		return;
 	}
 	if ((library = load_gl()) == NULL) {
 		return;
