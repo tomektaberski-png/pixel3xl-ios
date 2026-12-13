@@ -57,6 +57,13 @@ main(int argc, char **argv)
 			printf("metal-register: FAIL Metal has no MTLAddDevice\n");
 			return 1;
 		}
+		/*
+		 * Metal makes its device array on the first look at the devices (with none found here); MTLAddDevice
+		 * before that asserts _deviceArray != NULL (20H392, line 833). So: look, then add.
+		 */
+		NSArray *before = MTLCopyAllDevices();
+		printf("metal-register: before: %lu device(s), default %s\n", (unsigned long)before.count,
+		    MTLCreateSystemDefaultDevice() ? "some" : "nil");
 		add(dev);
 		id<MTLDevice> sys = MTLCreateSystemDefaultDevice();
 		NSArray *all = MTLCopyAllDevices();
