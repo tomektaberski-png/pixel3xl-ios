@@ -93,7 +93,7 @@ jobs:
             echo "$dst" >> patch-list.txt
             i=$((i + 1))
           done
-          for f in xnu/patches/099[0-9]-*.patch; do  # ours on top of sailfish's code
+          for f in xnu/patches/099[0-9]-*.patch xnu/patches/1[0-9][0-9][0-9]-*.patch; do  # ours on top of sailfish's code (1000+ too)
             [ -e "$f" ] || continue
             cp "$f" dxb/patches/
             basename "$f" >> patch-list.txt
