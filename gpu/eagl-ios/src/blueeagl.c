@@ -468,6 +468,38 @@ metal_problem(const char *text)
 	}
 }
 
+/*
+ * The deep framebuffer, off for Metal. QuartzCore (20H392) decides once whether the device uses CIF10, the
+ * two-plane extended-range 'b3a8' framebuffer (Metal's RGB10A8_2P_XR10, 550): __CADeviceUseCIF10_block_invoke
+ * stores the answer in a byte of its __bss (0x1e1df7318) under a dispatch_once token (0x1e1df7330), and
+ * AppleDisplay's constructor sets the display's deep flag from it. The CAEnableDeepFramebuffer preference set above
+ * did not reach it on the Metal path (the window server's pipelines were made for 550, whose blending metal2vulkan
+ * does not do: "Metal failed to build render pipeline"). So the byte is written NO and the token marked done, before
+ * CoreAnimation asks, where the code that reads and writes them is the code this was read from.
+ */
+#define CIF10_ANSWER            0x1e1df7318UL
+#define CIF10_ONCE              0x1e1df7330UL
+#define CIF10_STORE_AT          0x188381f68UL   /* strb w0, [x19, #0x318] in the block */
+#define CIF10_STORE_INSN        0x390c6260U
+#define CIF10_READ_AT           0x1883ad02cUL   /* ldrb w8, [x8, #0x318] in AppleDisplay::AppleDisplay */
+#define CIF10_READ_INSN         0x394c6108U
+
+static void
+metal_no_cif10(void)
+{
+	volatile uint8_t *answer = (volatile uint8_t *)(CIF10_ANSWER + slide);
+	volatile long *once = (volatile long *)(CIF10_ONCE + slide);
+
+	if (slide == 0 || *(const uint32_t *)(CIF10_STORE_AT + slide) != CIF10_STORE_INSN ||
+	    *(const uint32_t *)(CIF10_READ_AT + slide) != CIF10_READ_INSN) {
+		say("metal: CIF10: not the QuartzCore this was read from; the deep framebuffer is left alone\n");
+		return;
+	}
+	say("metal: CIF10 was %s (answer %u); now NO\n", *once == -1L ? "decided" : "not yet decided", *answer);
+	*answer = 0;
+	*once = -1L;
+}
+
 static int
 metal_mode(void)
 {
@@ -614,6 +646,7 @@ blueeagl_init(void)
 		watch_for_faults();
 	}
 	if (window_server && metal_mode()) {
+		metal_no_cif10();
 		metal_device();
 		if (cache != NULL) {
 			/* only the server's renderer hooks (they log whether it has an accelerated one); no GL */
