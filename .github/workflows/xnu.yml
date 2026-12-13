@@ -11,6 +11,9 @@ on:
       kernel_config:
         description: RELEASE / DEVELOPMENT / DEBUG
         default: DEVELOPMENT
+      runners:
+        description: 'JSON list of runners, e.g. ["macos-15"] (a run with its own list does not cancel the others)'
+        default: ''
   push:
     branches: [master]
     paths:
@@ -18,7 +21,7 @@ on:
       - ".github/workflows/xnu.yml"
 
 concurrency:
-  group: xnu-${{ github.ref }}
+  group: xnu-${{ github.ref }}-${{ inputs.runners || 'all' }}
   cancel-in-progress: true
 
 env:
@@ -56,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
+        runner: ${{ fromJSON(inputs.runners || '["macos-15","macos-15-intel"]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
