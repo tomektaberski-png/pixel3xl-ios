@@ -7,6 +7,10 @@ name: metal
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner (macos-15-intel, or macos-15 for arm64)
+        default: macos-15-intel
   push:
     paths:
       - 'gpu/metal/**'
@@ -20,7 +24,8 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15-intel     # (2026-12-13: GitHub short of arm64 macOS runners; the build is a cross-build either way)
+    # (2026-12-13: GitHub short of arm64 macOS runners; the build is a cross-build either way)
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
@@ -70,7 +75,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: bluemetal
+          name: bluemetal-${{ inputs.runner || 'macos-15-intel' }}
           path: |
             gpu/metal/out/bluemetal.dylib
             gpu/metal/out/bluemetal-unstripped.dylib
