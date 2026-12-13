@@ -1,0 +1,90 @@
+Pixel 3 XL: UI-priority threads take an idle Gold core first.
+
+The ADT describes the eight cores as one SMP cluster, so SpringBoard and the
+app being opened often ran on Silver (A55) and were late with the next
+animation state: backboardd sat idle 25-60 ms between frames when an app
+opened or closed. choose_processor() now sends a thread at kern.bluegold_pri
+(default 37) or above, below realtime, to an idle Gold core (CPUs 4-7) when
+there is one. sysctl kern.bluegold_pri=0 (or boot-arg bluegold_pri=0) turns
+it off; kern.bluegold_picks counts the choices.
+
+diff --git a/bsd/dev/blueline_cpufreq.c b/bsd/dev/blueline_cpufreq.c
+index 0cad323..4037220 100644
+--- a/bsd/dev/blueline_cpufreq.c
++++ b/bsd/dev/blueline_cpufreq.c
+@@ -74,6 +74,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -1343,9 +1344,18 @@ cpufreq_levels(void)
+ 	gov_start();
+ }
+ 
++/* 1001: UI-priority threads to an idle Gold core first (osfmk/kern/sched_prim.c choose_processor) */
++extern int sweet_gold_pri;
++extern uint64_t sweet_gold_picks;
++SYSCTL_INT(_kern, OID_AUTO, bluegold_pri, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gold_pri, 0,
++    "lowest thread priority that takes an idle Gold core first (0: off)");
++SYSCTL_QUAD(_kern, OID_AUTO, bluegold_picks, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_gold_picks,
++    "times a thread was sent to an idle Gold core that way");
++
+ void
+ blueline_cpufreq_init(void)
+ {
++	(void)PE_parse_boot_argn("bluegold_pri", &sweet_gold_pri, sizeof(sweet_gold_pri));
+ 	cpufreq_levels();
+ 	lmh_init();
+ 	guard_start();
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 8e29586..f7f63c9 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5021,6 +5021,11 @@ choose_next_pset(
+  *	The thread must be locked.  The pset must be locked,
+  *	and the resulting pset is locked on return.
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++int sweet_gold_pri = 37;                /* 1001 (see choose_processor) */
++uint64_t sweet_gold_picks;              /* (how often it chose Gold that way) */
++#endif
++
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,
+@@ -5032,6 +5037,32 @@ choose_processor(
+ 
+ 	assert(thread->sched_pri <= MAXPRI);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * 1001: Pixel 3: an idle Gold core first for UI work. The ADT describes the eight cores
++	 * as one SMP cluster, so a thread went to whichever core was free, often a Silver one
++	 * (A55, <= 1.77 GHz): SpringBoard and the app being opened were late with the next
++	 * animation state and backboardd waited 25-60 ms (open/close stutter, 2026-12-13). A
++	 * thread at sweet_gold_pri or above (default 37: user-initiated QoS and up, below
++	 * realtime) takes an idle Gold core (CPUs 4-7) if there is one; else as before.
++	 * kern.bluegold_pri (sysctl, boot-arg bluegold_pri) sets the level, 0 turns it off.
++	 */
++	{
++		int gp = sweet_gold_pri;
++		if (gp > 0 && thread->sched_pri >= gp && thread->sched_pri < BASEPRI_RTQUEUES) {
++			cpumap_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask &
++			    pset->primary_map & (cpumap_t)0xf0;
++			if (idle != 0) {
++				processor_t gold = processor_array[lsb_first(idle)];
++				if (gold != PROCESSOR_NULL && gold->processor_set == pset && gold->state == PROCESSOR_IDLE) {
++					sweet_gold_picks++;
++					return gold;
++				}
++			}
++		}
++	}
++#endif
++
+ 	/*
+ 	 * Prefer the hinted processor, when appropriate.
+ 	 */
