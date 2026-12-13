@@ -1,0 +1,47 @@
+Pixel 3 XL: keep binding GPU-submitting threads to Gold after 16 of them.
+
+0995 bound at most 16 threads a boot. Each restart of backboardd (and each app
+that draws with the GPU) used one up; after that backboardd's render thread
+stayed on Silver and app open/close frames took 15-20 ms. The remembered
+threads are now a ring of 64.
+
+diff --git a/bsd/dev/blueline_gpu.c b/bsd/dev/blueline_gpu.c
+index 8669d27..d99b1c0 100644
+--- a/bsd/dev/blueline_gpu.c
++++ b/bsd/dev/blueline_gpu.c
+@@ -6780,7 +6780,13 @@ blueline_gpu_probe(void)
+  * time a thread submits, it is bound to a Gold core (A75 at <= 2.65 GHz), 7, 6, 5, 4
+  * in turn, and stays there. At most BG_GOLD_MAX threads are bound in a boot.
+  */
+-#define BG_GOLD_MAX	16
++/*
++ * 1000: the threads remembered (so that each is bound once), a ring: with a hard limit of 16 a boot,
++ * the restarts of backboardd (and each app that draws with the GPU) used them up, and from then on
++ * backboardd's render thread ran on Silver again (frames of 15-20 ms when opening an app; 2026-12-13).
++ * A thread that falls out of the ring is bound again on its next submit, to a Gold core again.
++ */
++#define BG_GOLD_MAX	64
+ #define BG_GOLD_FIRST	4	/* CPUs 4-7: the Gold cluster (blueline_cpufreq.c cluster 1) */
+ #define BG_GOLD_N	4
+ extern processor_t thread_bind(processor_t);
+@@ -6805,18 +6811,14 @@ blue_gpu_core_gold_bind(void)
+ 	uint64_t tid = thread_tid(current_thread());
+ 	uint32_t k;
+ 	lck_mtx_lock(&bg_gold_lock);
+-	for (k = 0; k < bg_gold_n; k++) {
++	for (k = 0; k < BG_GOLD_MAX && k < bg_gold_n; k++) {
+ 		if (bg_gold_tid[k] == tid) {
+ 			lck_mtx_unlock(&bg_gold_lock);
+ 			return;
+ 		}
+ 	}
+-	if (bg_gold_n >= BG_GOLD_MAX) {
+-		lck_mtx_unlock(&bg_gold_lock);
+-		return;
+-	}
+ 	k = bg_gold_n;
+-	bg_gold_tid[bg_gold_n++] = tid;
++	bg_gold_tid[bg_gold_n++ % BG_GOLD_MAX] = tid;
+ 	lck_mtx_unlock(&bg_gold_lock);
+ 
+ 	int cpu = BG_GOLD_FIRST + BG_GOLD_N - 1 - (int)(k % BG_GOLD_N);
