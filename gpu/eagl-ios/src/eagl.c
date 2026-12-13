@@ -1225,8 +1225,13 @@ target_to_surface(struct eagl *e, struct image *image)
 		return;
 	}
 	if (image->shared) {
-		/* whoever looks at the surface's seed is to see that it has changed */
-		if (IOSurfaceLock(surface, 0, NULL) == 0) {
+		/*
+		 * whoever looks at the surface's seed is to see that it has changed -- but not for the
+		 * display's own buffers (the pool): nobody else reads them, and the kernel takes a new
+		 * seed for a CPU write, so the next submit cleaned and invalidated all 10 MB of the
+		 * buffer from the CPU caches, every frame (~1 ms of each animation frame; 2026-12-13).
+		 */
+		if (!image->pool && IOSurfaceLock(surface, 0, NULL) == 0) {
 			IOSurfaceUnlock(surface, 0, NULL);
 		}
 		if (image->pool) {

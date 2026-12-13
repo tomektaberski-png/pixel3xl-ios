@@ -314,6 +314,18 @@ call(unsigned selector, void *data, size_t size)
 		const char *v = getenv("bluedrm_calls");
 		call_stats_on = v == NULL || strcmp(v, "0") != 0;
 	}
+	if (selector == BLUE_GPU_SEL_GEM_MADVISE && size == sizeof(struct drm_msm_gem_madvise)) {
+		/*
+		 * The kernel never purges a BO (BlueGPUUserClient bg_madvise: retained = 1 and nothing
+		 * else), and Mesa's BO cache asks at every put and take: 6000 calls, 56 ms of
+		 * backboardd's time per 5 s of animation. Answered here.
+		 */
+		struct drm_msm_gem_madvise *m = data;
+		if (m->madv > 1)
+			return EINVAL;
+		m->retained = 1;
+		return 0;
+	}
 	uint64_t t0 = call_stats_on ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 	kern_return_t result = IOConnectCallStructMethod(connection, selector, data, size, data, &returned);
 	if (call_stats_on)
