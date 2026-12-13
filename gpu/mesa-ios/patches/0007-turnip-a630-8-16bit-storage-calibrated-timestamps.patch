@@ -1,0 +1,112 @@
+turnip (a630, Darwin): storageBuffer8BitAccess/16BitAccess and calibrated timestamps,
+the floor metal2vulkan requires. A630 has no 8/16-bit SSBO access: ir3 widens every
+SSBO load/store narrower than a dword (or unaligned) to 32-bit; loads shift the
+covering dword, partial stores become iand+ior atomics. Timestamps: MSM_PARAM_TIMESTAMP
+(CP_ALWAYS_ON_COUNTER via BlueGPU) against CLOCK_MONOTONIC[_RAW].
+
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index b98502c..5d2ef5d 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1200,6 +1200,28 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
+    align = nir_combined_align(align, align_offset);
+    assert(util_is_power_of_two_nonzero(align));
+ 
++   /* GPUs without 16-bit storage (a630): every SSBO access narrower than a
++    * dword, or not dword aligned, becomes 32-bit. Loads read the covering
++    * dword and shift; partial stores become iand+ior atomics
++    * (may_lower_unaligned_stores_to_atomics). This backs storageBuffer8/16BitAccess.
++    */
++   const struct ir3_compiler *compiler = (const struct ir3_compiler *)cb_data;
++   if (compiler && !compiler->options.storage_16bit &&
++       (intrin == nir_intrinsic_load_ssbo || intrin == nir_intrinsic_store_ssbo) &&
++       (bit_size < 32 || align < 4 || (bytes & 3))) {
++      unsigned dwords;
++      if (intrin == nir_intrinsic_load_ssbo)
++         dwords = align >= 4 ? DIV_ROUND_UP(bytes, 4) : 1;
++      else
++         dwords = (align >= 4 && bytes >= 4) ? bytes / 4 : 1;
++      return (nir_mem_access_size_align){
++         .num_components = MAX2(1, MIN2(dwords, 4)),
++         .bit_size = 32,
++         .align = 4,
++         .shift = nir_mem_access_shift_method_scalar,
++      };
++   }
++
+    /* But if we're only aligned to 1 byte, use 8-bit loads. If we're only
+     * aligned to 2 bytes, use 16-bit loads, unless we needed 8-bit loads due to
+     * the size.
+@@ -1585,6 +1607,8 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+                nir_var_mem_global | nir_var_mem_shared |
+                nir_var_function_temp | nir_var_mem_ssbo | nir_var_mem_global,
+       .callback = ir3_mem_access_size_align,
++      .may_lower_unaligned_stores_to_atomics = !so->compiler->options.storage_16bit,
++      .cb_data = (void *)so->compiler,
+    };
+ 
+    progress |= OPT(s, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 589d4bb..6fb962e 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -9,6 +9,15 @@
+ 
+ #include "tu_device.h"
+ 
++/* Darwin (bluedrm): MSM_PARAM_TIMESTAMP reads CP_ALWAYS_ON_COUNTER, which the
++ * BlueGPU kernel keeps running whenever the GPU is up, so calibrated timestamps
++ * (DEVICE + CLOCK_MONOTONIC[_RAW]) are offered there for metal2vulkan. */
++#ifdef __APPLE__
++#define TU_DARWIN_TIMESTAMPS true
++#else
++#define TU_DARWIN_TIMESTAMPS false
++#endif
++
+ #include "drm-uapi/drm_fourcc.h"
+ #include "git_sha1.h"
+ #include "perfcntrs/freedreno_perfcntr.h"
+@@ -216,12 +225,12 @@ get_device_extensions(const struct tu_physical_device *device,
+       (!device->info->props.has_sw_fuse || device->has_raytracing);
+ 
+    *ext = (struct vk_device_extension_table) { .table = {
+-      .KHR_8bit_storage = device->info->props.storage_8bit,
+-      .KHR_16bit_storage = device->info->props.storage_16bit,
++      .KHR_8bit_storage = device->info->props.storage_8bit || !device->info->props.storage_16bit,
++      .KHR_16bit_storage = true, /* a630: emulated with 32-bit accesses (ir3_mem_access_size_align) */
+       .KHR_acceleration_structure = has_raytracing,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
+-      .KHR_calibrated_timestamps = device->info->props.has_persistent_counter,
++      .KHR_calibrated_timestamps = device->info->props.has_persistent_counter || TU_DARWIN_TIMESTAMPS,
+       .KHR_compute_shader_derivatives = true,
+       .KHR_copy_commands2 = true,
+       .KHR_create_renderpass2 = true,
+@@ -319,7 +328,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_attachment_feedback_loop_dynamic_state = true,
+       .EXT_attachment_feedback_loop_layout = true,
+       .EXT_border_color_swizzle = true,
+-      .EXT_calibrated_timestamps = device->info->props.has_persistent_counter,
++      .EXT_calibrated_timestamps = device->info->props.has_persistent_counter || TU_DARWIN_TIMESTAMPS,
+       .EXT_color_write_enable = true,
+       .EXT_conditional_rendering = true,
+       .EXT_conservative_rasterization = device->info->chip >= 7,
+@@ -508,7 +517,7 @@ tu_get_features(struct tu_physical_device *pdevice,
+    features->inheritedQueries = true;
+ 
+    /* Vulkan 1.1 */
+-   features->storageBuffer16BitAccess            = pdevice->info->props.storage_16bit;
++   features->storageBuffer16BitAccess            = true; /* native, or emulated where !storage_16bit */
+    features->uniformAndStorageBuffer16BitAccess  = false;
+    features->storagePushConstant16               = false;
+    features->storageInputOutput16                = false;
+@@ -529,7 +538,8 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* Vulkan 1.2 */
+    features->samplerMirrorClampToEdge            = true;
+    features->drawIndirectCount                   = true;
+-   features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit;
++   features->storageBuffer8BitAccess             =
++      pdevice->info->props.storage_8bit || !pdevice->info->props.storage_16bit;
+    features->uniformAndStorageBuffer8BitAccess   = false;
+    features->storagePushConstant8                = false;
+    features->shaderBufferInt64Atomics =

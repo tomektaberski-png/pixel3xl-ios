@@ -42,9 +42,9 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Tools (bison, flex)
+      - name: Tools (bison, flex, glslang)
         run: |
-          brew install bison flex
+          brew install bison flex glslang
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
 
@@ -55,8 +55,8 @@ jobs:
           xcrun --sdk iphoneos clang --version | head -1
           bison --version | head -1; flex --version
 
-      - name: Mesa (bluegl.dylib)
-        run: PYTHON="$(command -v python3)" gpu/mesa-ios/build-mesa-ios.sh
+      - name: Mesa (bluegl.dylib; Turnip as bluevk.dylib with vk-smoke, vk-draw, vk-storage)
+        run: VK=1 PYTHON="$(command -v python3)" gpu/mesa-ios/build-mesa-ios.sh
 
       - name: EAGL shim (blueeagl.dylib, blueeagl-gl.dylib)
         run: gpu/eagl-ios/build.sh
@@ -80,6 +80,8 @@ jobs:
           cp gpu/eagl-ios/out/blueeagl.dylib gpu/eagl-ios/out/blueeagl-gl.dylib "$R/usr/lib/"
           [ -f gpu/eagl-ios/out/eagl-test ] && cp gpu/eagl-ios/out/eagl-test "$R/usr/local/bin/"
           [ -f gpu/mesa-ios/out/gles-triangle ] && cp gpu/mesa-ios/out/gles-triangle "$R/usr/local/bin/"
+          cp gpu/mesa-ios/out/bluevk.dylib "$R/usr/lib/"
+          for t in vk-smoke vk-draw vk-storage; do cp "gpu/mesa-ios/out/$t" "$R/usr/local/bin/"; done
           cp -R audio/redwood-hal/out/RedwoodAudio.driver "$R/System/Library/Audio/Plug-Ins/HAL/"
           for b in bluerun hello bluesh bluectl bluels blueps blueinstall bluetar; do cp "tools/bluerun/out/$b" "$R/usr/local/bin/"; done
           cp tools/apps/bluemis/out/bluemis.dylib "$R/usr/lib/"

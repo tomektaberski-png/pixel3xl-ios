@@ -12,7 +12,8 @@
 #                                  gles-triangle there: exercises bluedrm, the uapi and Mesa's
 #                                  compiler + command-stream building on the Mac
 #   VK=1 ./build-mesa-ios.sh       also build Turnip (Vulkan 1.3, msm over bluedrm) as
-#                                  out/bluevk.dylib + out/vk-smoke + out/vk-draw; with HOST=1 also a macOS
+#                                  out/bluevk.dylib + out/vk-smoke + out/vk-draw (+ out/vk-storage
+#                                  with glslangValidator); with HOST=1 also a macOS
 #                                  copy with the fake BlueGPU, and run vk-smoke there
 #
 # Outputs in mesa-ios/out/: bluegl.dylib (stripped, ad-hoc signed, install name
@@ -215,6 +216,15 @@ build_vk_for() {
 	codesign -f -s - "$OD/vk-smoke" 2>/dev/null
 	"${CC[@]}" -O2 -Wall -I"$M/include" "$H/test/vk-draw.c" -o "$OD/vk-draw"
 	codesign -f -s - "$OD/vk-draw" 2>/dev/null
+	# vk-storage: 8/16-bit storage and calibrated timestamps (patch 0007); needs glslangValidator
+	if command -v glslangValidator >/dev/null; then
+		glslangValidator -V --target-env vulkan1.2 --vn vk_storage_spv -o "$B/vk_storage_spv.h" \
+			"$H/test/vk-storage.comp" > "$B/glslang-vk-storage.log" || { cat "$B/glslang-vk-storage.log"; exit 1; }
+		"${CC[@]}" -O2 -Wall -I"$M/include" -I"$B" "$H/test/vk-storage.c" -o "$OD/vk-storage"
+		codesign -f -s - "$OD/vk-storage" 2>/dev/null
+	else
+		log "[$T] no glslangValidator: vk-storage not built"
+	fi
 }
 
 build_for ios
@@ -254,6 +264,11 @@ if [ "${HOST:-0}" = 1 ]; then
 		"$O/host/vk-smoke" "$O/host/bluevk.dylib" 2>&1 | tee "$O/host/vk-smoke.log"
 		grep -q 'errors 0$' "$O/host/vk-smoke.log" && grep -q 'all calls succeeded' "$O/host/vk-smoke.log" ||
 			{ echo "vk-smoke failed on the fake BlueGPU"; exit 1; }
+		if [ -x "$O/host/vk-storage" ]; then
+			log "[macos] running vk-storage over the fake BlueGPU (call sequence only)"
+			VK_STORAGE_FAKE=1 "$O/host/vk-storage" "$O/host/bluevk.dylib" 2>&1 | tee "$O/host/vk-storage.log"
+			grep -q 'all calls succeeded' "$O/host/vk-storage.log" || { echo "vk-storage failed on the fake BlueGPU"; exit 1; }
+		fi
 	fi
 fi
 log "done: $O/bluegl.dylib, $O/gles-triangle"
