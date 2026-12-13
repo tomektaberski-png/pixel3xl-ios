@@ -38,6 +38,10 @@ if [ ! -f "$M2V/.bluemetal-patched" ]; then
 		0014-runtime-m65-compact-descriptor-pool-and-slabs 0096-consumer-worker-start; do
 		git -C "$M2V" apply "$AM/bridge/patches/$p.patch"
 	done
+	# ours, for the A630 (gpu/metal/patches)
+	for p in "$H"/patches/*.patch; do
+		git -C "$M2V" apply "$p"
+	done
 	touch "$M2V/.bluemetal-patched"
 fi
 M2V_REV=$(git -C "$M2V" rev-parse HEAD)
@@ -77,7 +81,7 @@ codegen-units = ${CGU:-16}
 EOF
 # metal2vulkan's own lock file (where it has one) pins the dependencies both share
 [ -f "$B/Cargo.lock" ] || [ ! -f "$M2V/Cargo.lock" ] || cp "$M2V/Cargo.lock" "$B/Cargo.lock"
-RUNTIME_ID=$(printf '%s\n%s\n' "$M2V_REV" "$(cat "$AM"/bridge/patches/*.patch | shasum -a 256)" | shasum -a 256 | cut -c1-32)
+RUNTIME_ID=$(printf '%s\n%s\n' "$M2V_REV" "$(cat "$AM"/bridge/patches/*.patch "$H"/patches/*.patch | shasum -a 256)" | shasum -a 256 | cut -c1-32)
 (
 	cd "$B"
 	export IPHONEOS_DEPLOYMENT_TARGET=$MIN NMB_COMPONENT_ID=$AM_REV NMB_RUNTIME_ID=$RUNTIME_ID \

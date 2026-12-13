@@ -1,0 +1,19 @@
+metal2vulkan (pixel3-ios): Shared storage in write-combined memory where the device has no
+cached coherent memory type (Turnip on the Adreno 630). Applied after AdrenoMetal's patches.
+
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1551,7 +1551,12 @@
+     };
+     match (
+         first(PRIVATE_MEMORY),
+-        first(SHARED_MEMORY),
++        // pixel3-ios: the Adreno 630 (Snapdragon 845) has no IO-coherent cached memory, so
++        // Turnip's host-visible memory is write-combined only. Shared storage takes that where no
++        // cached coherent type exists: still coherent, only the CPU's reads are uncached.
++        first(SHARED_MEMORY).or_else(|| {
++            first(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
++        }),
+         first(RING_MEMORY),
+     ) {
+         (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {
