@@ -1195,3 +1195,25 @@ What it took (`work/test/app1..14`):
 | | 628 bytes, over the 607 limit | 0214: `blueapps=1` stands for the 186-byte `sweetenv` |
 
 Open: installing again over an installed copy fails ("Failed to make staged container live"); IPA files; launching from the home screen icon.
+
+## 2026-12-13: first Metal on the phone
+
+`metal-triangle` (`gpu/metal/test/`) draws through Metal: UniXNU/AdrenoMetal's frontend and Rust bridge over metal2vulkan (`gpu/metal/build-bluemetal.sh`, GitHub `metal.yml`) as `/usr/lib/bluemetal.dylib`, opening Turnip (`/usr/lib/bluevk.dylib`) as its Vulkan loader. The system doesn't use it: the test opens the device itself.
+
+```
+metal-triangle: device "Turnip Adreno (TM) 630"
+metal-triangle: library with 3 functions
+metal-triangle: COMPUTE ok: status 4, wrong 0 of 1024 (out[1] daa66d14, want daa66d14)
+metal-triangle: DRAW ok: status 4, centre ffff8000, corner ff000000, orange 20808, black 44728, other 0, lit 20808 (want ~20972)
+```
+
+What it took, in the order the phone showed it:
+
+| Step | Refusal | Fix |
+|---|---|---|
+| Turnip floor | no 8/16-bit storage buffers, no calibrated timestamps | Mesa 0007: ir3 widens sub-dword SSBO accesses to 32-bit (loads shift, partial stores iand+ior atomics; byte offsets kept); timestamps from `PARAM_TIMESTAMP`. `vk-storage` checks both |
+| loader | `Loader(MissingEntryPoint)` | Mesa 0008: Turnip also exports `vkGetInstanceProcAddr` |
+| runtime floor | no `HOST_VISIBLE \| HOST_COHERENT \| HOST_CACHED` memory | metal2vulkan 0101: Shared storage in write-combined memory (SDM845 has no IO-coherent cached memory) |
+| frontend | `unexpected _MTLDevice ABI` | frontend 0001: iOS 16's `_MTLDevice` is 528 bytes (iPadOS 17.7: 536); the subclass adds and reads no ivars |
+
+Open: two `SUBMIT` calls over 2 ms at the first submit; the Shared storage CPU reads are uncached.
