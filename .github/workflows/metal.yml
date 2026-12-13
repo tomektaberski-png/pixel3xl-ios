@@ -1,0 +1,72 @@
+# metal: the Metal frontend for iOS 16 arm64 (gpu/metal/build-bluemetal.sh).
+#   bluemetal.dylib   UniXNU/AdrenoMetal's frontend + its Rust bridge over UniXNU/metal2vulkan,
+#                     opening Turnip (/usr/lib/bluevk.dylib, from ios-userland) as its Vulkan driver
+#   metal-triangle    the first test: a compute kernel and one triangle through Metal
+# Neither is used by the system: the phone gets them by hand (/usr/lib, /usr/local/bin).
+name: metal
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'gpu/metal/**'
+      - '.github/workflows/metal.yml'
+
+env:
+  # the commits the frontend is written against (AdrenoMetal README: metal2vulkan development, 87a869f)
+  ADRENOMETAL_REV: bfb49d4e7230e03898a51dea0d51c2ba79e69645
+  METAL2VULKAN_REV: 87a869f7fc4b73265d4812c40d8cccb6a83c7b17
+  RUST: 1.98.0
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sources (AdrenoMetal, metal2vulkan) at their pinned commits
+        run: |
+          fetch() { mkdir -p "$1" && git -C "$1" init -q && git -C "$1" fetch -q --depth 1 "$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
+          fetch "$RUNNER_TEMP/AdrenoMetal" https://github.com/UniXNU/AdrenoMetal.git "$ADRENOMETAL_REV"
+          fetch "$RUNNER_TEMP/metal2vulkan" https://github.com/UniXNU/metal2vulkan.git "$METAL2VULKAN_REV"
+          git -C "$RUNNER_TEMP/AdrenoMetal" log --oneline -1
+          git -C "$RUNNER_TEMP/metal2vulkan" log --oneline -1
+
+      - name: Tools (Rust with the iOS target, LLVM for llvm-as, the Metal compiler)
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --target aarch64-apple-ios
+          brew install llvm
+          echo "LLVM_AS=$(brew --prefix llvm)/bin/llvm-as" >> "$GITHUB_ENV"
+          xcrun -sdk iphoneos metal --version || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk iphoneos metal --version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            gpu/metal/build/target
+          key: bluemetal-${{ env.METAL2VULKAN_REV }}-${{ env.ADRENOMETAL_REV }}-${{ env.RUST }}-${{ hashFiles('gpu/metal/build-bluemetal.sh') }}
+          restore-keys: |
+            bluemetal-${{ env.METAL2VULKAN_REV }}-${{ env.ADRENOMETAL_REV }}-${{ env.RUST }}-
+            bluemetal-${{ env.METAL2VULKAN_REV }}-
+
+      - name: bluemetal.dylib and metal-triangle
+        run: gpu/metal/build-bluemetal.sh "$RUNNER_TEMP/AdrenoMetal" "$RUNNER_TEMP/metal2vulkan"
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          tail -200 gpu/metal/build/frontend.log 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bluemetal
+          path: |
+            gpu/metal/out/bluemetal.dylib
+            gpu/metal/out/bluemetal-unstripped.dylib
+            gpu/metal/out/metal-triangle
+            gpu/metal/out/shaders.metallib
+            gpu/metal/out/sizes.txt

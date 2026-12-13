@@ -14,6 +14,7 @@ on:
   push:
     paths:
       - 'gpu/**'
+      - '!gpu/metal/**'
       - 'audio/**'
       - '.github/workflows/ios-userland.yml'
 

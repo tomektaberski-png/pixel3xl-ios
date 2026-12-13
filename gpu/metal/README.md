@@ -2,7 +2,14 @@
 
 Route: Metal frontend (AdrenoMetal, MIT, to be adapted to iOS 16), then metal2vulkan (translates
 AIR to SPIR-V), then Turnip (`gpu/mesa-ios`, `VK=1`, out/bluevk.dylib), then bluedrm, then BlueGPU.
-The frontend doesn't exist yet. Translated QuartzCore pipelines are drawn by `gpu/mesa-ios/test/vk-draw.c`.
+Translated QuartzCore pipelines are drawn by `gpu/mesa-ios/test/vk-draw.c`.
+
+The frontend: `build-bluemetal.sh` (GitHub: `.github/workflows/metal.yml`) builds UniXNU/AdrenoMetal's
+`NativeBridgeMetalFrontend.mm` (MIT) and its Rust bridge over UniXNU/metal2vulkan (GPL-2.0-or-later OR
+LGPL-3.0-or-later, with AdrenoMetal's 15 runtime patches) for iOS 16 arm64 as `bluemetal.dylib`, and the
+test `test/metal-triangle` (a compute kernel and one triangle). Both commits are pinned in the workflow.
+Turnip needs patch 0007 (8/16-bit storage buffers, calibrated timestamps): `vk-storage` checks it.
+On the phone: `bluemetal.dylib` in /usr/lib, `metal-triangle` in /usr/local/bin, then run `metal-triangle`.
 
 | File | What |
 |---|---|
