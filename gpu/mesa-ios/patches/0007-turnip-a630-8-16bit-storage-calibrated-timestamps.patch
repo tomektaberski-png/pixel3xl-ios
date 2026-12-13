@@ -1,8 +1,9 @@
 turnip (a630, Darwin): storageBuffer8BitAccess/16BitAccess and calibrated timestamps,
 the floor metal2vulkan requires. A630 has no 8/16-bit SSBO access: ir3 widens every
 SSBO load/store narrower than a dword (or unaligned) to 32-bit; loads shift the
-covering dword, partial stores become iand+ior atomics. Timestamps: MSM_PARAM_TIMESTAMP
-(CP_ALWAYS_ON_COUNTER via BlueGPU) against CLOCK_MONOTONIC[_RAW].
+covering dword, partial stores become iand+ior atomics. Narrow SSBO accesses keep
+byte offsets (max_offset_shift 0), which the widening pass needs. Timestamps:
+MSM_PARAM_TIMESTAMP (CP_ALWAYS_ON_COUNTER via BlueGPU) against CLOCK_MONOTONIC[_RAW].
 
 diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
 index b98502c..5d2ef5d 100644
@@ -46,6 +47,31 @@ index b98502c..5d2ef5d 100644
     };
  
     progress |= OPT(s, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
+diff --git a/src/freedreno/ir3/ir3_nir_lower_io_offsets.c b/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
+index 77d3b16..07945a4 100644
+--- a/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
++++ b/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
+@@ -433,6 +433,20 @@ ir3_nir_max_offset_shift(nir_intrinsic_instr *intr, const void *data)
+       if (compiler->gen < 6)
+          return 0;
+ 
++      /* No 16-bit storage (a630): accesses narrower than a dword are widened
++       * later by nir_lower_mem_access_bit_sizes (ir3_mem_access_size_align),
++       * which only takes byte offsets (offset_shift 0).
++       */
++      if (!compiler->options.storage_16bit) {
++         unsigned bits = 32;
++         if (intr->intrinsic == nir_intrinsic_store_deref)
++            bits = nir_src_bit_size(intr->src[1]);
++         else if (nir_intrinsic_infos[intr->intrinsic].has_dest)
++            bits = intr->def.bit_size;
++         if (bits < 32)
++            return 0;
++      }
++
+       /* SSBO accesses can be up to dword shifted for 32-bit accesses. Request
+        * that we always try to align up to that, so that vectorization can try
+        * to build accesses across bit sizes.  We'll legalize the shift for the
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
 index 589d4bb..6fb962e 100644
 --- a/src/freedreno/vulkan/tu_device.cc
