@@ -674,13 +674,53 @@ fence_done(uint32_t fence, uint32_t queue, int64_t deadline)
 	return call(DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &wait, sizeof(wait)) == 0;
 }
 
+/*
+ * The newest fence known retired. Fences are numbered on one ring, which runs them in order
+ * (blue_gpu_uapi.h: one global sequence), so every fence at or below it is retired too.
+ * syncobj_poll used to ask the kernel (WAIT_FENCE, timeout 0) about each pending point of each
+ * syncobj: hundreds of calls a frame from metal2vulkan's completion thread, half a core.
+ */
+static uint32_t retired_hint;
+static bool retired_known;
+
+static void
+note_retired(uint32_t fence)
+{
+	uint32_t old = __atomic_load_n(&retired_hint, __ATOMIC_RELAXED);
+
+	while ((!__atomic_load_n(&retired_known, __ATOMIC_RELAXED) || (int32_t)(fence - old) > 0) &&
+	       !__atomic_compare_exchange_n(&retired_hint, &old, fence, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+		;
+	__atomic_store_n(&retired_known, true, __ATOMIC_RELEASE);
+}
+
+static bool
+fence_retired(uint32_t fence, uint32_t queue, uint32_t *not_before)
+{
+	uint32_t hint = __atomic_load_n(&retired_hint, __ATOMIC_ACQUIRE);
+
+	if (__atomic_load_n(&retired_known, __ATOMIC_ACQUIRE) && (int32_t)(fence - hint) <= 0)
+		return true;
+	/* a fence at or after one this pass already found pending is pending too */
+	if (*not_before != 0 && (int32_t)(fence - *not_before) >= 0)
+		return false;
+	if (fence_done(fence, queue, 0)) {
+		note_retired(fence);
+		return true;
+	}
+	if (*not_before == 0 || (int32_t)(fence - *not_before) < 0)
+		*not_before = fence;
+	return false;
+}
+
 static void
 syncobj_poll(struct syncobj *s)
 {
 	unsigned kept = 0;
+	uint32_t not_before = 0;
 
 	for (unsigned i = 0; i < s->pending; i++) {
-		if (fence_done(s->on_the_way[i].fence, s->on_the_way[i].queue, 0)) {
+		if (fence_retired(s->on_the_way[i].fence, s->on_the_way[i].queue, &not_before)) {
 			if (s->on_the_way[i].point > s->reached)
 				s->reached = s->on_the_way[i].point;
 		} else {
@@ -724,6 +764,8 @@ retire_thread(void *arg)
 		pthread_mutex_unlock(&syncobj_lock);
 		int64_t t0 = now_ns();
 		bool done = fence_done(fence, queue, t0 + 100000000LL);
+		if (done)
+			note_retired(fence);
 		if (!done && now_ns() - t0 < 1000000)
 			usleep(1000);   /* refused at once (a queue gone): no spin */
 		pthread_mutex_lock(&syncobj_lock);
