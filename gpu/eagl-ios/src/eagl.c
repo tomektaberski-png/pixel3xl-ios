@@ -4842,7 +4842,28 @@ install(void)
 	const char *argument;
 
 	/* the kernel's boot-args are where a run is told things */
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+	int got = sysctlbyname("kern.bootargs", arguments, &size, NULL, 0);
+	{
+		/* and /var/mobile/blueeagl.args, added after them: the same words, for a run without a reboot (killall backboardd) */
+		FILE *f = fopen("/var/mobile/blueeagl.args", "r");
+		if (f != NULL) {
+			size_t have = strlen(arguments);
+			if (have + 2 < sizeof(arguments)) {
+				arguments[have++] = ' ';
+				size_t n = fread(arguments + have, 1, sizeof(arguments) - 1 - have, f);
+				arguments[have + n] = 0;
+				for (size_t i = have; i < have + n; i++) {
+					if (arguments[i] == '\n') {
+						arguments[i] = ' ';
+					}
+				}
+				say("hakios-gl: also /var/mobile/blueeagl.args: %s\n", arguments + have);
+			}
+			fclose(f);
+			got = 0;
+		}
+	}
+	if (got == 0) {
 		if ((argument = strstr(arguments, "gltrace=")) != NULL) {
 			trace_last = trace_first = (unsigned)strtoul(argument + 8, (char **)&argument, 10);
 			if (*argument == '-') {
