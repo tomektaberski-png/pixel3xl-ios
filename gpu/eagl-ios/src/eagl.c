@@ -853,6 +853,13 @@ surface_shared(struct eagl *e, struct image *image)
  */
 #define STRIPES         4
 static int still_seldom = 1;
+/*
+ * (touch_lat=1) this frame's looks at pictures' memory, for the "tl: h" line: bytes added up and the microseconds it took,
+ * and the changes seen by the sum alone (no seed moved) -- of pictures CoreAnimation made surfaces around (wrapped), and
+ * of the others -- against those the seed told of.
+ */
+static uint64_t sum_bytes, sum_us;
+static unsigned sum_looks, sum_seen_wrapped, sum_seen_other, seed_seen;
 
 /* The memory added up 32 bytes at a time in four independent lanes (the one-lane chain ran at ~1 GB/s). */
 static uint64_t
@@ -906,7 +913,13 @@ surface_changed(struct eagl *e, struct image *image)
 		size_t part = (size / STRIPES) & ~(size_t)31, from = part * k, len = k == STRIPES - 1 ? size - from : part;
 
 		image->looked = e->frames + 1;
+		uint64_t t0 = latency_lines ? now_us() : 0;
 		sum = add_up(base + from, len, len);
+		if (latency_lines) {
+			sum_us += now_us() - t0;
+			sum_bytes += len;
+			sum_looks++;
+		}
 		if (!(image->stripe_known & (1u << k))) {
 			image->stripe_known |= 1u << k;
 			image->stripe_sum[k] = sum;
@@ -916,6 +929,11 @@ surface_changed(struct eagl *e, struct image *image)
 			return false;
 		}
 		image->stripe_sum[k] = sum;
+		if (image->wrapped) {
+			sum_seen_wrapped++;
+		} else {
+			sum_seen_other++;
+		}
 		return true;
 	}
 	unsigned still = size > STILL_BIG_BYTES ? STILL_LOOKS_BIG : STILL_LOOKS;
@@ -923,10 +941,23 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
 	image->looked = e->frames + 1;
+	uint64_t t0 = latency_lines ? now_us() : 0;
 	sum = add_up(base, size, sum);
+	if (latency_lines) {
+		sum_us += now_us() - t0;
+		sum_bytes += size;
+		sum_looks++;
+	}
 	if (sum == image->sum) {
 		image->unchanged += image->unchanged < still;
 		return false;
+	}
+	if (image->sum != 0 || image->unchanged != 0) {         /* (not the first look, when attached) */
+		if (image->wrapped) {
+			sum_seen_wrapped++;
+		} else {
+			sum_seen_other++;
+		}
 	}
 	image->sum = sum;
 	image->unchanged = 0;
@@ -1715,6 +1746,13 @@ frame_end(struct eagl *e, bool finished)
 		 */
 		__asm__ volatile ("mrs %0, TPIDR_EL0" : "=r" (tpidr));
 		say("tl: g %u began %llu ended %llu %u cpu %u\n", e->frames, e->began, after, e->draws, (unsigned)(tpidr & 0xfff));
+		if (sum_looks != 0 || seed_seen != 0) {
+			/* "tl: h FRAME looks N bytes B us T changed wrapped W other O seed S" (tools/sums.py) */
+			say("tl: h %u looks %u bytes %llu us %llu changed wrapped %u other %u seed %u\n", e->frames, sum_looks,
+			    (unsigned long long)sum_bytes, (unsigned long long)sum_us, sum_seen_wrapped, sum_seen_other, seed_seen);
+		}
+		sum_bytes = sum_us = 0;
+		sum_looks = sum_seen_wrapped = sum_seen_other = seed_seen = 0;
 	}
 	if (frame_lines) {
 		/*
@@ -1889,7 +1927,8 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 		e->bound[e->unit] = texture;
 	}
 	if (texture != 0 && e->image_count != 0 && (image = image_of(e, texture)) != NULL && !image->shared &&
-	    (!image->target ? IOSurfaceGetSeed(image->surface) != image->seed || surface_changed(e, image) :
+	    (!image->target ? (IOSurfaceGetSeed(image->surface) != image->seed && (seed_seen++, true)) ||
+	    surface_changed(e, image) :
 	    image->wrapped && !image->painted && surface_changed(e, image))) {
 		surface_to_texture(e, image);
 	}

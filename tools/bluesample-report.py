@@ -113,7 +113,7 @@ def name(addr, is_pc):
         img = '?'
         if e:
             img = e[2].rsplit('/', 1)[-1]
-            if e[1] != '?':
+            if e[1] not in ('?', '<redacted>'):
                 best = (e[0] - slide, e[1])
         if local:
             ls = local_sym(look - slide)
