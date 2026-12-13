@@ -66,6 +66,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -500,6 +502,73 @@ metal_no_cif10(void)
 	*once = -1L;
 }
 
+/*
+ * The extended-range pipelines CoreAnimation warms up. MetalContext makes, at its start, pipelines for every format
+ * it might draw into -- BGRA8, RGBA16F, 551 and the deep framebuffer's 'b3a8' (550, RGB10A8_2P_XR10) -- even where
+ * the display's framebuffer is BGRA8 (the journal of the third run: CADeviceUseCIF10 was already NO), and aborts when
+ * one is refused. metal2vulkan does not blend into the extended-range formats (550-555: Format, NotImplemented). So a
+ * refused pipeline with such an attachment is made again with BGRA8Unorm there: it is not drawn with while the
+ * framebuffer is BGRA8, and if it ever were, the frontend's encoder sees a format mismatch, not a dead window server.
+ * The method wrapped is the frontend device's -newRenderPipelineStateWithDescriptor:options:reflection:error:, which
+ * its -newRenderPipelineStateWithDescriptor:error: and completion-handler forms call.
+ */
+typedef id (*new_rps_t)(id, SEL, id, unsigned long, id *, id *);
+static new_rps_t orig_new_rps;
+static unsigned metal_pipelines_redone;
+
+#define MSG(type, ...)          ((type)objc_msgSend)(__VA_ARGS__)
+
+static id
+my_new_rps(id self, SEL sel, id descriptor, unsigned long options, id *reflection, id *error)
+{
+	id state = orig_new_rps(self, sel, descriptor, options, reflection, error), copy, attachments;
+	unsigned changed = 0;
+
+	if (state != nil || descriptor == nil) {
+		return state;
+	}
+	copy = MSG(id (*)(id, SEL), descriptor, sel_registerName("copy"));
+	attachments = MSG(id (*)(id, SEL), copy, sel_registerName("colorAttachments"));
+	for (unsigned long i = 0; i < 8; i++) {
+		id attachment = MSG(id (*)(id, SEL, unsigned long), attachments, sel_registerName("objectAtIndexedSubscript:"), i);
+		unsigned long format = MSG(unsigned long (*)(id, SEL), attachment, sel_registerName("pixelFormat"));
+
+		if (format >= 550 && format <= 555) {
+			MSG(void (*)(id, SEL, unsigned long), attachment, sel_registerName("setPixelFormat:"), 80UL);
+			changed++;
+		}
+	}
+	if (changed != 0) {
+		if (error != NULL) {
+			*error = nil;
+		}
+		state = orig_new_rps(self, sel, copy, options, reflection, error);
+		if (metal_pipelines_redone++ < 16) {
+			id label = MSG(id (*)(id, SEL), descriptor, sel_registerName("label"));
+			const char *text = label != nil ? MSG(const char *(*)(id, SEL), label, sel_registerName("UTF8String")) : NULL;
+
+			say("metal: pipeline %s refused for an extended-range attachment: made with BGRA8 there (%u) -> %s\n",
+			    text != NULL ? text : "-", changed, state != nil ? "made" : "refused again");
+		}
+	}
+	MSG(void (*)(id, SEL), copy, sel_registerName("release"));
+	return state;
+}
+
+static void
+metal_wrap_pipelines(id device)
+{
+	SEL selector = sel_registerName("newRenderPipelineStateWithDescriptor:options:reflection:error:");
+	Method method = class_getInstanceMethod(object_getClass(device), selector);
+
+	if (method == NULL) {
+		say("metal: the device has no %s; pipelines not wrapped\n", sel_getName(selector));
+		return;
+	}
+	orig_new_rps = (new_rps_t)method_setImplementation(method, (IMP)my_new_rps);
+	say("metal: render pipelines wrapped (extended-range attachments made again as BGRA8)\n");
+}
+
 static int
 metal_mode(void)
 {
@@ -563,6 +632,7 @@ metal_device(void)
 		say("metal: OFF: no device: %s\n", text);
 		return 0;
 	}
+	metal_wrap_pipelines(device);
 	before = create();                      /* (Metal's device array made: none found) */
 	add(device);
 	after = create();

@@ -37,7 +37,7 @@ jobs:
             -Wno-unused-parameter -Wno-sign-compare -Wno-frame-address -Wno-missing-field-initializers \
             -fvisibility=hidden -dynamiclib -install_name /usr/lib/blueeagl.dylib -current_version 1 \
             -compatibility_version 1 -Wl,-exported_symbols_list,out/no-exports.txt -I$H/src \
-            -o out/blueeagl.dylib $H/src/blueeagl.c -framework CoreFoundation -framework IOKit -Wl,-no_warn_inits
+            -o out/blueeagl.dylib $H/src/blueeagl.c -framework CoreFoundation -framework IOKit -lobjc -Wl,-no_warn_inits
           codesign -f -s - out/blueeagl.dylib
           xcrun vtool -show-build out/blueeagl.dylib | grep -E 'platform|minos'
           if xcrun nm -m -u out/blueeagl.dylib | grep 'weak external'; then echo "weak imports"; exit 1; fi

@@ -57,7 +57,7 @@ build_for() {
 	log "[$T] blueeagl.dylib"
 	"${CC[@]}" -fvisibility=hidden -dynamiclib -install_name $INST_E -current_version 1 -compatibility_version 1 \
 		-Wl,-exported_symbols_list,"$B/no-exports.txt" -I"$H/src" -o "$OD/blueeagl.dylib" "$H/src/blueeagl.c" \
-		-framework CoreFoundation -framework IOKit -Wl,-no_warn_inits
+		-framework CoreFoundation -framework IOKit -lobjc -Wl,-no_warn_inits
 	log "[$T] blueeagl-gl.dylib"
 	# (default visibility: the exported_symbols_list alone decides; eagl.c's two tables stay plain globals)
 	"${CC[@]}" -dynamiclib -install_name $INST_G -current_version 1 -compatibility_version 1 \
