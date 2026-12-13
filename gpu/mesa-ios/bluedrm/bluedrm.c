@@ -690,9 +690,68 @@ syncobj_poll(struct syncobj *s)
 	s->pending = kept;
 }
 
+/*
+ * The retire thread: sleeps in the kernel (WAIT_FENCE, woken by the GPU's interrupt) on the oldest
+ * fence a syncobj still waits for, then marks what retired and wakes the host waiters. Waiters
+ * whose points include one not submitted yet (metal2vulkan's completion thread waits for "the GPU
+ * or a host wake") used to poll every fence once a millisecond instead: 1000 WAIT_FENCE polls a
+ * second and no kernel wait at all. Lock held when called.
+ */
+static pthread_once_t retire_once = PTHREAD_ONCE_INIT;
+static uint32_t syncobj_top = 1;        /* handles in use are below it */
+
+static void *
+retire_thread(void *arg)
+{
+	(void)arg;
+	pthread_mutex_lock(&syncobj_lock);
+	for (;;) {
+		uint32_t fence = 0, queue = 0;
+		bool have = false;
+
+		for (uint32_t h = 1; h < syncobj_top; h++) {
+			struct syncobj *s = &syncobjs[h];
+			if (!s->used)
+				continue;
+			for (unsigned k = 0; k < s->pending; k++)
+				if (!have || (int32_t)(s->on_the_way[k].fence - fence) < 0)
+					fence = s->on_the_way[k].fence, queue = s->on_the_way[k].queue, have = true;
+		}
+		if (!have) {
+			pthread_cond_wait(&syncobj_submitted, &syncobj_lock);
+			continue;
+		}
+		pthread_mutex_unlock(&syncobj_lock);
+		int64_t t0 = now_ns();
+		bool done = fence_done(fence, queue, t0 + 100000000LL);
+		if (!done && now_ns() - t0 < 1000000)
+			usleep(1000);   /* refused at once (a queue gone): no spin */
+		pthread_mutex_lock(&syncobj_lock);
+		for (uint32_t h = 1; h < syncobj_top; h++)
+			if (syncobjs[h].used && syncobjs[h].pending != 0)
+				syncobj_poll(&syncobjs[h]);
+		pthread_cond_broadcast(&syncobj_submitted);
+	}
+	return NULL;
+}
+
+static void
+retire_start(void)
+{
+	pthread_t t;
+	pthread_attr_t a;
+
+	pthread_attr_init(&a);
+	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&t, &a, retire_thread, NULL) != 0)
+		fprintf(stderr, "bluedrm: no retire thread: waiters poll\n");
+	pthread_attr_destroy(&a);
+}
+
 static void
 syncobj_add(struct syncobj *s, uint64_t point, uint32_t fence, uint32_t queue)
 {
+	pthread_once(&retire_once, retire_start);
 	if (s->pending == PENDING)
 		syncobj_poll(s);
 	if (s->pending == PENDING) {
@@ -717,6 +776,8 @@ drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
 		if (!syncobjs[h].used) {
 			memset(&syncobjs[h], 0, sizeof(syncobjs[h]));
 			syncobjs[h].used = true;
+			if (h >= syncobj_top)
+				syncobj_top = h + 1;
 			syncobjs[h].reached = (flags & DRM_SYNCOBJ_CREATE_SIGNALED) ? 1 : 0;
 			*handle = h;
 			pthread_mutex_unlock(&syncobj_lock);
@@ -862,14 +923,15 @@ timeline_wait(uint32_t *handles, uint64_t *points, unsigned count, int64_t deadl
 			fence_done(wait_fence, wait_queue, deadline);
 			pthread_mutex_lock(&syncobj_lock);
 		} else {
-			/* a point not submitted yet: wait for a submit/signal, 1 ms steps (realtime cond clock) */
+			/* a point not submitted yet: sleep until a submit, a signal or the retire thread wakes us
+			 * (realtime cond clock; 100 ms steps only as a safety net) */
 			struct timeval tv;
 			struct timespec until;
 			int64_t left = deadline - now_ns();
 			int64_t real;
 
 			gettimeofday(&tv, NULL);
-			real = (int64_t)tv.tv_sec * 1000000000 + (int64_t)tv.tv_usec * 1000 + (left < 1000000 ? left : 1000000);
+			real = (int64_t)tv.tv_sec * 1000000000 + (int64_t)tv.tv_usec * 1000 + (left < 100000000 ? left : 100000000);
 			until.tv_sec = real / 1000000000;
 			until.tv_nsec = real % 1000000000;
 			pthread_cond_timedwait(&syncobj_submitted, &syncobj_lock, &until);
@@ -948,12 +1010,20 @@ submit_with_syncobjs(struct drm_msm_gem_submit *submit, unsigned long size)
 	uint32_t queue;
 	int error;
 
+	/* One ring, run in order: a point already submitted is done before this submission starts, so
+	 * the host waits only until each one is submitted (or signalled), not until the GPU ran it. A
+	 * full wait here kept the CPU and the GPU from overlapping: every frame waited for the one before
+	 * it to end. BLUEDRM_WAIT_END=1: the full wait as before. */
+	static int wait_end = -1;
+	if (wait_end < 0)
+		wait_end = getenv("BLUEDRM_WAIT_END") != NULL && atoi(getenv("BLUEDRM_WAIT_END")) != 0;
 	for (uint32_t i = 0; i < nin; i++) {
 		const struct drm_msm_syncobj *x = (const void *)((const uint8_t *)in + i * stride);
 		uint32_t h = x->handle;
 		uint64_t p = x->point;
 		int r = timeline_wait(&h, &p, 1, now_ns() + 10000000000LL,
-		                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+		                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
+		                      (wait_end ? 0 : DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE), NULL);
 		if (r != 0)
 			return r;
 		if (x->flags & MSM_SYNCOBJ_RESET)
