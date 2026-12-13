@@ -28,6 +28,8 @@
 #include <unistd.h>
 
 #include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
+#include <execinfo.h>
 
 #include "xf86drm.h"
 #include "drm-uapi/msm_drm.h"
@@ -235,11 +237,87 @@ drmOpenWithType(const char *name, const char *busid, int type)
 	return dup(connection_fd);
 }
 
+/*
+ * Where the time in the kernel goes (stutter hunt, 2026-12-13): every 5 s one line with the calls
+ * per selector (count, total and longest us), and for a submit or fence wait over 2 ms the return
+ * addresses that led to it, as image+offset (bluegl+0x... is symbolized with the unstripped dylib
+ * from the bluegl-symbols artifact), the first 60 of them. bluedrm_calls=0 in the environment
+ * turns both off.
+ */
+#define CALL_STATS_SELS 128
+static struct { uint32_t n; uint64_t ns, max_ns; } call_stats[CALL_STATS_SELS];
+static uint64_t call_stats_t0;
+static unsigned call_slow_said;
+static int call_stats_on = -1;
+static pthread_mutex_t call_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+call_slow(unsigned selector, uint64_t ns)
+{
+	void *frames[12];
+	int n = backtrace(frames, 12);
+	char line[900];
+	size_t used = (size_t)snprintf(line, sizeof(line), "bluedrm: slow sel 0x%02x %llu us:", selector,
+	    (unsigned long long)(ns / 1000));
+	for (int i = 1; i < n && used < sizeof(line) - 64; i++) {
+		Dl_info info;
+		const char *name = "?";
+		uintptr_t off = (uintptr_t)frames[i];
+		if (dladdr(frames[i], &info) && info.dli_fname != NULL) {
+			name = strrchr(info.dli_fname, '/') ? strrchr(info.dli_fname, '/') + 1 : info.dli_fname;
+			off = (uintptr_t)frames[i] - (uintptr_t)info.dli_fbase;
+		}
+		used += (size_t)snprintf(line + used, sizeof(line) - used, " %s+0x%lx", name, (unsigned long)off);
+	}
+	fprintf(stderr, "%s\n", line);
+}
+
+static void
+call_account(unsigned selector, uint64_t t0)
+{
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), ns = now - t0;
+	unsigned k = selector % CALL_STATS_SELS;
+	pthread_mutex_lock(&call_stats_lock);
+	call_stats[k].n++;
+	call_stats[k].ns += ns;
+	if (ns > call_stats[k].max_ns)
+		call_stats[k].max_ns = ns;
+	bool say_slow = ns > 2000000 && (selector == BLUE_GPU_SEL_WAIT_FENCE || selector == BLUE_GPU_SEL_GEM_SUBMIT) && call_slow_said < 60;
+	if (say_slow)
+		call_slow_said++;
+	char sum[700] = "";
+	if (call_stats_t0 == 0) {
+		call_stats_t0 = now;
+	} else if (now - call_stats_t0 >= 5000000000ull) {
+		size_t used = (size_t)snprintf(sum, sizeof(sum), "bluedrm: 5s calls (sel n total_us max_us):");
+		for (unsigned i = 0; i < CALL_STATS_SELS; i++) {
+			if (call_stats[i].n != 0 && used < sizeof(sum) - 48)
+				used += (size_t)snprintf(sum + used, sizeof(sum) - used, " 0x%02x %u %llu %llu;", i,
+				    call_stats[i].n, (unsigned long long)(call_stats[i].ns / 1000),
+				    (unsigned long long)(call_stats[i].max_ns / 1000));
+		}
+		memset(call_stats, 0, sizeof(call_stats));
+		call_stats_t0 = now;
+	}
+	pthread_mutex_unlock(&call_stats_lock);
+	if (sum[0])
+		fprintf(stderr, "%s\n", sum);
+	if (say_slow)
+		call_slow(selector, ns);
+}
+
 static int
 call(unsigned selector, void *data, size_t size)
 {
 	size_t returned = size;
+	if (call_stats_on < 0) {
+		const char *v = getenv("bluedrm_calls");
+		call_stats_on = v == NULL || strcmp(v, "0") != 0;
+	}
+	uint64_t t0 = call_stats_on ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 	kern_return_t result = IOConnectCallStructMethod(connection, selector, data, size, data, &returned);
+	if (call_stats_on)
+		call_account(selector, t0);
 
 	TRACE("sel 0x%02x size %zu -> 0x%x\n", selector, size, result);
 	switch (result) {

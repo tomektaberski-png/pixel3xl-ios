@@ -103,3 +103,10 @@ jobs:
         with:
           name: ios-userland-${{ matrix.runner }}
           path: ios-userland.tar
+
+      # Mesa with its local symbols, to read the addresses in crash logs and bluedrm's "slow" lines
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bluegl-symbols-${{ matrix.runner }}
+          path: gpu/mesa-ios/out/bluegl-unstripped.dylib
+          if-no-files-found: warn
