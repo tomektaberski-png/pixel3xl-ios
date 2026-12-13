@@ -97,6 +97,14 @@ struct blue_gpu_iosurface;
 int bluedrm_iosurface_describe(int fd, struct blue_gpu_iosurface *s);  /* 0 or -1 + errno */
 int bluedrm_user_memory(int fd, const void *address, uint64_t size, uint32_t *handle);
 
+/* ---- not libdrm: VK_EXT_external_memory_host in Turnip (patch 0009) ---- */
+/* the IOSurfaces mapped in this process, by address: told by the Metal frontend (and under HakiOS's name,
+ * hakios_drm_host_surface), asked by Turnip; 0: not a surface of ours */
+void bluedrm_host_surface(const void *base, uint64_t size, uint32_t surface);
+uint32_t bluedrm_host_surface_at(const void *base, uint64_t size);
+/* the pages drmPrimeFDToHandle(fd, -1, ...) imports next on this thread (BLUE_GPU_SEL_USERPTR); NULL: none */
+void bluedrm_prime_user_memory(const void *address, uint64_t size);
+
 #ifdef __cplusplus
 }
 #endif

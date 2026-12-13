@@ -207,6 +207,9 @@ build_vk_for() {
 		# the Metal frontend opens bluevk.dylib as its Vulkan loader (patch 0008)
 		xcrun nm -gU "$OD/bluevk.dylib" | grep -q ' _vkGetInstanceProcAddr$' ||
 			{ echo "bluevk.dylib does not export vkGetInstanceProcAddr"; exit 1; }
+		# and the host-surface registry the Metal frontend tells (patch 0009, bluedrm.c)
+		xcrun nm -gU "$OD/bluevk.dylib" | grep -q ' _hakios_drm_host_surface$' ||
+			{ echo "bluevk.dylib does not export hakios_drm_host_surface"; exit 1; }
 	else
 		"${CC[@]}" -O2 -Wall -I"$H" -c "$H/fake/fake_bluegpu.c" -o "$OD/fake_bluegpu.o"
 		local LINK

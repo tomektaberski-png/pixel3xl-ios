@@ -1,0 +1,103 @@
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 2119e90..b8c7085 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -8,6 +8,9 @@
+  */
+ 
+ #include "tu_device.h"
++#if defined(__APPLE__) && defined(TU_HAS_MSM)
++#include <xf86drm.h>   /* pixel3-ios: bluedrm (host memory imports) */
++#endif
+ 
+ /* Darwin (bluedrm): MSM_PARAM_TIMESTAMP reads CP_ALWAYS_ON_COUNTER, which the
+  * BlueGPU kernel keeps running whenever the GPU is up, so calibrated timestamps
+@@ -351,6 +354,9 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_dma_buf = true,
++#if defined(__APPLE__) && defined(TU_HAS_MSM)
++      .EXT_external_memory_host = true,   /* pixel3-ios: IOSurfaces and user pages, bluedrm */
++#endif
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
+       .EXT_fragment_density_map = true,
+       .EXT_fragment_density_map_offset = true,
+@@ -1420,6 +1426,10 @@ tu_get_properties(struct tu_physical_device *pdevice,
+ 
+    /* VK_EXT_custom_border_color */
+    props->maxCustomBorderColorSamplers = TU_BORDER_COLOR_COUNT;
++#if defined(__APPLE__) && defined(TU_HAS_MSM)
++   /* VK_EXT_external_memory_host: whole pages (16 KiB on iOS) */
++   props->minImportedHostPointerAlignment = 16384;
++#endif
+ 
+    /* VK_KHR_performance_query */
+    props->allowCommandBufferQueryCopies = false;
+@@ -3797,6 +3807,24 @@ tu_AllocateMemory(VkDevice _device,
+          /* take ownership and close the fd */
+          close(fd_info->fd);
+       }
++#if defined(__APPLE__) && defined(TU_HAS_MSM)
++   } else if (const VkImportMemoryHostPointerInfoEXT *host_info =
++                 vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT)) {
++      /* pixel3-ios (after HakiOS turnip-darwin.patch): the memory of an IOSurface mapped here, which the
++       * kernel makes a BO of by its ID (zero copy: a window server's framebuffer), or else the caller's
++       * pages themselves (BLUE_GPU_SEL_USERPTR). */
++      uint32_t surface = bluedrm_host_surface_at(host_info->pHostPointer, pAllocateInfo->allocationSize);
++      result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      if (surface != 0)
++         result = tu_bo_init_dmabuf(device, &mem->bo, pAllocateInfo->allocationSize,
++                                    alignment, alloc_flags, (int) surface);
++      if (result != VK_SUCCESS) {
++         bluedrm_prime_user_memory(host_info->pHostPointer, pAllocateInfo->allocationSize);
++         result = tu_bo_init_dmabuf(device, &mem->bo, pAllocateInfo->allocationSize,
++                                    alignment, alloc_flags, -1);
++         bluedrm_prime_user_memory(NULL, 0);
++      }
++#endif
+    } else if (mem->vk.ahardware_buffer) {
+ #if DETECT_OS_ANDROID
+       const native_handle_t *handle = AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
+@@ -4528,6 +4556,22 @@ tu_GetMemoryFdPropertiesKHR(VkDevice _device,
+    return VK_SUCCESS;
+ }
+ 
++#if defined(__APPLE__) && defined(TU_HAS_MSM)
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
++                                     VkExternalMemoryHandleTypeFlagBits handleType,
++                                     const void *pHostPointer,
++                                     VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++   (void) handleType;
++   pMemoryHostPointerProperties->memoryTypeBits =
++      ((uintptr_t) pHostPointer & 16383) == 0
++         ? (1u << device->physical_device->memory.non_lazy_type_count) - 1 : 0;
++   return VK_SUCCESS;
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_GetPhysicalDeviceMultisamplePropertiesEXT(
+    VkPhysicalDevice                            physicalDevice,
+diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+index ac8bb63..bdf82ab 100644
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -749,9 +749,15 @@ msm_bo_init_dmabuf(struct tu_device *dev,
+ {
+    flags = static_cast<enum tu_bo_alloc_flags>(flags | TU_BO_ALLOC_DMABUF);
+ 
++#ifdef __APPLE__
++   /* pixel3-ios: the "fd" is an IOSurfaceID (bluedrm's drmPrimeFDToHandle), or -1 for host memory
++    * (VK_EXT_external_memory_host, tu_AllocateMemory) bluedrm was told of with bluedrm_prime_user_memory */
++   off_t real_size = prime_fd >= 0 ? (off_t) bluedrm_import_size(dev->fd, prime_fd) : (off_t) size;
++#else
+    /* lseek() to get the real size */
+    off_t real_size = lseek(prime_fd, 0, SEEK_END);
+    lseek(prime_fd, 0, SEEK_SET);
++#endif
+    if (real_size < 0 || static_cast<uint64_t>(real_size) < size)
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+ 

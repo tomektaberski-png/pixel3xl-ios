@@ -492,12 +492,90 @@ bluedrm_import_size(int fd, int surface_id)
 	return bluedrm_iosurface_describe(fd, &s) == 0 ? (s.size + 0xfffull) & ~0xfffull : 0;
 }
 
+/*
+ * Host memory for Turnip (VK_EXT_external_memory_host, patch 0009), as HakiOS's hakios.drm.c (MIT): the IOSurfaces
+ * mapped in this process, by address. The Metal frontend says where it mapped one (its surface imports) and Turnip
+ * asks whether a host pointer it is to import is one: the kernel then makes a BO of the surface by its ID, the same
+ * memory the display scans out, where a USERPTR of those pages would be refused or copied.
+ */
+#define HOST_SURFACES 64
+static struct { uintptr_t base; uint64_t size; uint32_t surface; } host_surfaces[HOST_SURFACES];
+static unsigned host_surfaces_next, host_surfaces_hi;
+static pthread_mutex_t host_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread const void *prime_user_memory;
+static __thread uint64_t prime_user_size;
+
+EXPORT void
+bluedrm_host_surface(const void *base, uint64_t size, uint32_t surface)
+{
+	unsigned i, free_slot = HOST_SURFACES;
+
+	pthread_mutex_lock(&host_surfaces_lock);
+	for (i = 0; i < host_surfaces_hi; i++) {
+		if (host_surfaces[i].base == (uintptr_t)base)
+			break;
+		if (host_surfaces[i].base == 0 && free_slot == HOST_SURFACES)
+			free_slot = i;
+	}
+	if (i == host_surfaces_hi) {
+		if (free_slot != HOST_SURFACES)
+			i = free_slot;
+		else if (host_surfaces_hi < HOST_SURFACES)
+			i = host_surfaces_hi++;
+		else
+			i = host_surfaces_next++ % HOST_SURFACES;
+	}
+	host_surfaces[i].base = (uintptr_t)base;
+	host_surfaces[i].size = size;
+	host_surfaces[i].surface = surface;
+	pthread_mutex_unlock(&host_surfaces_lock);
+}
+
+/* HakiOS's name for it, which the Metal frontend's surface imports look up in the Vulkan library */
+EXPORT void
+hakios_drm_host_surface(const void *base, uint64_t size, uint32_t surface)
+{
+	bluedrm_host_surface(base, size, surface);
+}
+
+EXPORT uint32_t
+bluedrm_host_surface_at(const void *base, uint64_t size)
+{
+	uint32_t surface = 0;
+
+	pthread_mutex_lock(&host_surfaces_lock);
+	for (unsigned i = 0; i < host_surfaces_hi; i++) {
+		if (host_surfaces[i].base == (uintptr_t)base && host_surfaces[i].size >= size) {
+			surface = host_surfaces[i].surface;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&host_surfaces_lock);
+	return surface;
+}
+
+EXPORT void
+bluedrm_prime_user_memory(const void *address, uint64_t size)
+{
+	prime_user_memory = address;
+	prime_user_size = size;
+}
+
 int
 drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
 {
 	struct blue_gpu_iosurface s = { .surface = (uint32_t)prime_fd, .handle = 0 };
-	int error = call(BLUE_GPU_SEL_IOSURFACE, &s, sizeof(s));
+	int error;
 
+	if (prime_fd < 0) {
+		/* Turnip's host memory that is no surface of ours: the caller's pages themselves */
+		if (prime_user_memory == NULL) {
+			errno = EINVAL;
+			return -1;
+		}
+		return bluedrm_user_memory(fd, prime_user_memory, prime_user_size, handle);
+	}
+	error = call(BLUE_GPU_SEL_IOSURFACE, &s, sizeof(s));
 	(void)fd;
 	if (error != 0) {
 		errno = error;
