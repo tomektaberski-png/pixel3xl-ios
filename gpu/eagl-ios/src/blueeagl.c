@@ -773,6 +773,17 @@ blueeagl_init(void)
 				fclose(f);
 			}
 			metal_timeline = strstr(words, "touch_lat=1") != NULL || strstr(blog_bootargs(), "touch_lat=1") != NULL;
+			/* env:NAME=VALUE words: environment for the Metal frontend and the runtime (e.g. env:SHENG_DIAG=1,
+			 * the frontend's frame trace), set before they load */
+			for (char *w = strtok(words, " \t\n"); w != NULL; w = strtok(NULL, " \t\n")) {
+				char *eq;
+
+				if (strncmp(w, "env:", 4) == 0 && (eq = strchr(w + 4, '=')) != NULL && eq != w + 4) {
+					*eq = 0;
+					setenv(w + 4, eq + 1, 1);
+					say("metal: %s=%s from blueeagl.args\n", w + 4, eq + 1);
+				}
+			}
 		}
 		metal_no_cif10();
 		metal_device();
