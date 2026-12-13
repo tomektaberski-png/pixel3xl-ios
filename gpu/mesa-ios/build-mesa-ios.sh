@@ -204,6 +204,9 @@ build_vk_for() {
 		cp "$BO/$LIB" "$OD/bluevk-unstripped.dylib"
 		install_name_tool -id /usr/lib/bluevk.dylib "$OD/bluevk-unstripped.dylib" 2>/dev/null
 		xcrun strip -x -o "$OD/bluevk.dylib" "$OD/bluevk-unstripped.dylib"
+		# the Metal frontend opens bluevk.dylib as its Vulkan loader (patch 0008)
+		xcrun nm -gU "$OD/bluevk.dylib" | grep -q ' _vkGetInstanceProcAddr$' ||
+			{ echo "bluevk.dylib does not export vkGetInstanceProcAddr"; exit 1; }
 	else
 		"${CC[@]}" -O2 -Wall -I"$H" -c "$H/fake/fake_bluegpu.c" -o "$OD/fake_bluegpu.o"
 		local LINK

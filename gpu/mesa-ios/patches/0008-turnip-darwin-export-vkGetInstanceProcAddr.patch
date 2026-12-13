@@ -1,0 +1,28 @@
+turnip (Darwin): export vkGetInstanceProcAddr as well as vk_icdGetInstanceProcAddr.
+iOS has no Vulkan loader; the Metal frontend (bluemetal.dylib, metal2vulkan's runtime
+through ash) opens /usr/lib/bluevk.dylib as its loader and looks the loader's name up.
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 6fb962e..2119e90 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3561,6 +3561,19 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
+    return tu_GetInstanceProcAddr(instance, pName);
+ }
+ 
++#ifdef __APPLE__
++/* iOS has no Vulkan loader: whoever opens bluevk.dylib as its loader by path
++ * (metal2vulkan's runtime under the Metal frontend, bluemetal.dylib) looks up
++ * the loader's entry point, which here is the driver's own.
++ */
++extern "C" PUBLIC
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++vkGetInstanceProcAddr(VkInstance instance, const char *pName)
++{
++   return tu_GetInstanceProcAddr(instance, pName);
++}
++#endif
++
+ static VkResult
+ tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
+ {
