@@ -294,6 +294,8 @@ struct image {
 	unsigned looked;                /* ... the frame in which that memory was last looked at, */
 	uint64_t sum;                   /* ... and what it added up to */
 	unsigned unchanged;             /* ... and how many looks in a row found it the same (surface_changed()) */
+	uint64_t stripe_sum[4];         /* a big one: each quarter's sum, one quarter a frame (surface_changed()) */
+	unsigned stripe_known;          /* ... and which of them have been added up (bits) */
 	GLenum to, internal, format, type;
 	uint32_t plane, seed;
 	GLsizei width, height;
@@ -843,7 +845,40 @@ surface_shared(struct eagl *e, struct image *image)
  */
 #define STILL_LOOKS_BIG 12
 #define STILL_BIG_BYTES (2u << 20)
-static int still_seldom = 1;                    /* boot-arg glstill=0: every surface looked at every frame (for comparing) */
+/*
+ * 2026-12-13: a big one is looked at a quarter a frame instead (STRIPES), every frame: adding up a 9 MB picture in one
+ * go was 8 ms of a frame (glslow: glBindTexture, all of it on the CPU), every frame for the first 12 frames after an
+ * application opened and every 8th after that, the stutter of opening and closing. A change is seen at most 4 frames
+ * late; the first round of quarters only learns what is there.
+ */
+#define STRIPES         4
+static int still_seldom = 1;
+
+/* The memory added up 32 bytes at a time in four independent lanes (the one-lane chain ran at ~1 GB/s). */
+static uint64_t
+add_up(const uint8_t *p, size_t size, uint64_t sum)
+{
+	uint64_t a = sum, b = sum ^ 0x632be59bd9b4e019ull, c = sum + 0x9e3779b97f4a7c15ull, d = ~sum, w[4];
+	size_t at = 0;
+
+	for (; at + 32 <= size; at += 32) {
+		memcpy(w, p + at, 32);
+		a = (a ^ w[0]) * 0x9e3779b97f4a7c15ull;
+		b = (b ^ w[1]) * 0xc2b2ae3d27d4eb4full;
+		c = (c ^ w[2]) * 0x165667b19e3779f9ull;
+		d = (d ^ w[3]) * 0x27d4eb2f165667c5ull;
+		a ^= a >> 29;
+		b ^= b >> 31;
+		c ^= c >> 27;
+		d ^= d >> 33;
+	}
+	for (; at + 8 <= size; at += 8) {
+		memcpy(w, p + at, 8);
+		a = (a ^ w[0]) * 0x9e3779b97f4a7c15ull;
+		a ^= a >> 29;
+	}
+	return a ^ (b * 3) ^ (c * 5) ^ (d * 7);
+}                    /* boot-arg glstill=0: every surface looked at every frame (for comparing) */
 static bool
 surface_changed(struct eagl *e, struct image *image)
 {
@@ -851,7 +886,7 @@ surface_changed(struct eagl *e, struct image *image)
 	size_t size = IOSurfaceGetBytesPerRow(surface) * (size_t)(image->height - 1) +
 	    (size_t)image->width * bytes_a_pixel(image->format, image->type);
 	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
-	uint64_t sum, word;
+	uint64_t sum;
 
 	/*
 	 * Never past the surface's memory: a texture can be described bigger than its surface (more rows, or more
@@ -866,16 +901,29 @@ surface_changed(struct eagl *e, struct image *image)
 	if (image->looked == e->frames + 1 || base == NULL || IOSurfaceGetPlaneCount(surface) > 0) {
 		return false;
 	}
+	if (still_seldom && size > STILL_BIG_BYTES) {
+		unsigned k = (e->frames + IOSurfaceGetID(surface)) % STRIPES;
+		size_t part = (size / STRIPES) & ~(size_t)31, from = part * k, len = k == STRIPES - 1 ? size - from : part;
+
+		image->looked = e->frames + 1;
+		sum = add_up(base + from, len, len);
+		if (!(image->stripe_known & (1u << k))) {
+			image->stripe_known |= 1u << k;
+			image->stripe_sum[k] = sum;
+			return false;
+		}
+		if (sum == image->stripe_sum[k]) {
+			return false;
+		}
+		image->stripe_sum[k] = sum;
+		return true;
+	}
 	unsigned still = size > STILL_BIG_BYTES ? STILL_LOOKS_BIG : STILL_LOOKS;
 	if (still_seldom && image->unchanged >= still && (e->frames + IOSurfaceGetID(surface)) % STILL_EVERY != 0) {
 		return false;
 	}
 	image->looked = e->frames + 1;
-	for (size_t at = 0; at + 8 <= size; at += 8) {
-		memcpy(&word, base + at, 8);
-		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
-		sum ^= sum >> 29;
-	}
+	sum = add_up(base, size, sum);
 	if (sum == image->sum) {
 		image->unchanged += image->unchanged < still;
 		return false;
