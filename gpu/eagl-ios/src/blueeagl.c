@@ -69,6 +69,7 @@
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -172,6 +173,104 @@ my_renderer(void *server)
  * all: "tl: m FIRST began:us began:us ..." (tools/jank.py reads them as eagl's "tl: g" lines).
  */
 static int metal_timeline;
+
+/*
+ * Metal mode's thread watch (thr=1 in /var/mobile/blueeagl.args): every 5 s, the process's busiest
+ * threads with their priority (current/base) and CPU time. m2vpri=N: the metal2vulkan runtime's
+ * threads (m2v-submit translates and submits every frame, m2v-complete retires) are raised to
+ * priority N with a precedence policy: Rust starts them at the default 31, under the kernel's
+ * "UI threads take an idle Gold core" line (patch 1001, kern.bluegold_pri 37).
+ */
+static int thread_watch, m2v_pri;
+
+static void
+threads_pass(uint64_t *last_ns, uint64_t *last_id, int slots)
+{
+	thread_act_array_t list;
+	mach_msg_type_number_t n = 0;
+	struct { uint64_t id, ns; int cur, base; char name[24]; } top[8];
+	int tops = 0;
+
+	if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS)
+		return;
+	for (mach_msg_type_number_t i = 0; i < n; i++) {
+		thread_extended_info_data_t x;
+		thread_identifier_info_data_t idi;
+		mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT, c2 = THREAD_IDENTIFIER_INFO_COUNT;
+
+		if (thread_info(list[i], THREAD_EXTENDED_INFO, (thread_info_t)&x, &c) != KERN_SUCCESS ||
+		    thread_info(list[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&idi, &c2) != KERN_SUCCESS) {
+			mach_port_deallocate(mach_task_self(), list[i]);
+			continue;
+		}
+		if (m2v_pri > 0 && strncmp(x.pth_name, "m2v-", 4) == 0 && x.pth_curpri < m2v_pri &&
+		    (strcmp(x.pth_name, "m2v-submit") == 0 || strcmp(x.pth_name, "m2v-complete") == 0)) {
+			thread_precedence_policy_data_t pr = { .importance = m2v_pri - x.pth_priority };
+			thread_precedence_policy_data_t old;
+			mach_msg_type_number_t pc = THREAD_PRECEDENCE_POLICY_COUNT;
+			boolean_t def = FALSE;
+
+			if (thread_policy_get(list[i], THREAD_PRECEDENCE_POLICY, (thread_policy_t)&old, &pc, &def) == KERN_SUCCESS)
+				pr.importance += old.importance;
+			kern_return_t kr = thread_policy_set(list[i], THREAD_PRECEDENCE_POLICY, (thread_policy_t)&pr,
+			    THREAD_PRECEDENCE_POLICY_COUNT);
+			say("metal: %s priority %d/%d -> importance %d: %s\n", x.pth_name, x.pth_curpri, x.pth_priority,
+			    pr.importance, kr == KERN_SUCCESS ? "raised" : mach_error_string(kr));
+		}
+		uint64_t ns = x.pth_user_time + x.pth_system_time, before = 0;
+		for (int k = 0; k < slots; k++)
+			if (last_id[k] == idi.thread_id) {
+				before = last_ns[k];
+				last_ns[k] = ns;
+				break;
+			} else if (last_id[k] == 0) {
+				last_id[k] = idi.thread_id;
+				last_ns[k] = ns;
+				break;
+			}
+		uint64_t d = ns >= before ? ns - before : 0;
+		int at = tops < 8 ? tops++ : 7;
+		if (at == 7 && tops == 8 && d <= top[7].ns) {
+			mach_port_deallocate(mach_task_self(), list[i]);
+			continue;
+		}
+		top[at].id = idi.thread_id;
+		top[at].ns = d;
+		top[at].cur = x.pth_curpri;
+		top[at].base = x.pth_priority;
+		strlcpy(top[at].name, x.pth_name[0] ? x.pth_name : "-", sizeof(top[at].name));
+		for (int k = at; k > 0 && top[k].ns > top[k - 1].ns; k--) {
+			__typeof__(top[0]) t = top[k];
+			top[k] = top[k - 1];
+			top[k - 1] = t;
+		}
+		mach_port_deallocate(mach_task_self(), list[i]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof(list[0]));
+	if (thread_watch) {
+		char line[512];
+		int o = snprintf(line, sizeof(line), "thr 5s:");
+		for (int k = 0; k < tops && o < (int)sizeof(line) - 64; k++)
+			o += snprintf(line + o, sizeof(line) - o, " %s#%llu %d/%d %llums", top[k].name,
+			    (unsigned long long)(top[k].id & 0xffff), top[k].cur, top[k].base,
+			    (unsigned long long)(top[k].ns / 1000000));
+		say("%s\n", line);
+	}
+}
+
+static void *
+threads_watch(void *arg)
+{
+	static uint64_t last_ns[256], last_id[256];
+
+	(void)arg;
+	pthread_setname_np("blueeagl-threads");
+	for (;;) {
+		sleep(5);
+		threads_pass(last_ns, last_id, 256);
+	}
+	return NULL;
+}
 static unsigned timeline_frames, timeline_count;
 static uint64_t timeline_began[32];
 static uint32_t timeline_us[32];
@@ -773,6 +872,11 @@ blueeagl_init(void)
 				fclose(f);
 			}
 			metal_timeline = strstr(words, "touch_lat=1") != NULL || strstr(blog_bootargs(), "touch_lat=1") != NULL;
+			thread_watch = strstr(words, "thr=1") != NULL;
+			{
+				const char *mp = strstr(words, "m2vpri=");
+				m2v_pri = mp != NULL ? atoi(mp + 7) : 0;
+			}
 			/* env:NAME=VALUE words: environment for the Metal frontend and the runtime (e.g. env:SHENG_DIAG=1,
 			 * the frontend's frame trace), set before they load */
 			for (char *w = strtok(words, " \t\n"); w != NULL; w = strtok(NULL, " \t\n")) {
@@ -787,6 +891,11 @@ blueeagl_init(void)
 		}
 		metal_no_cif10();
 		metal_device();
+		if (thread_watch || m2v_pri > 0) {
+			pthread_t t;
+			pthread_create(&t, NULL, threads_watch, NULL);
+			pthread_detach(t);
+		}
 		if (cache != NULL) {
 			/* only the server's renderer hooks (they log whether it has an accelerated one); no GL */
 			orig_renderer = replace_virtual("renderer", VSLOT(VT_EAGL_SERVER, 0x1a0), EXPECT_RENDERER, my_renderer);
