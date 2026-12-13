@@ -68,7 +68,7 @@ jobs:
       - name: bluerun, bluesh and friends
         run: |
           cd tools/bluerun
-          ./build.sh bluesh.c bluectl.c bluels.c blueps.c bluetar.c
+          ./build.sh bluesh.c bluectl.c bluels.c blueps.c bluetar.c bluesample.c
           ./build-blueinstall.sh
       - name: bluemis (sideloading)
         run: tools/apps/bluemis/build.sh
@@ -84,7 +84,7 @@ jobs:
           cp gpu/mesa-ios/out/bluevk.dylib "$R/usr/lib/"
           for t in vk-smoke vk-draw vk-storage; do cp "gpu/mesa-ios/out/$t" "$R/usr/local/bin/"; done
           cp -R audio/redwood-hal/out/RedwoodAudio.driver "$R/System/Library/Audio/Plug-Ins/HAL/"
-          for b in bluerun hello bluesh bluectl bluels blueps blueinstall bluetar; do cp "tools/bluerun/out/$b" "$R/usr/local/bin/"; done
+          for b in bluerun hello bluesh bluectl bluels blueps blueinstall bluetar bluesample; do cp "tools/bluerun/out/$b" "$R/usr/local/bin/"; done
           cp tools/apps/bluemis/out/bluemis.dylib "$R/usr/lib/"
           # debug symbols stay off the phone (RedwoodAudio.driver's build puts its .dSYM inside)
           find "$R" -name '*.dSYM' -prune -exec rm -rf {} +

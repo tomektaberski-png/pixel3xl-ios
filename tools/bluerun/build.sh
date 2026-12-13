@@ -6,7 +6,7 @@
 #   tools/bluerun/build.sh FILE.c...  also builds each FILE.c to out/FILE
 #
 # Any Xcode with an iPhoneOS SDK works (xcrun --sdk iphoneos). Set
-# ENTITLEMENTS=plist to sign with entitlements (the kernel's AMFI stand-in
+# ENTITLEMENTS=plist to sign with entitlements (or put NAME.ent beside NAME.c) (the kernel's AMFI stand-in
 # reads the XML entitlements blob; sweet 0035).
 #
 # Signing: the kernel refuses code pages without a valid signature, so an
@@ -20,8 +20,11 @@ cd "$(dirname "$0")"
 mkdir -p out
 cc=(xcrun --sdk iphoneos clang -arch arm64 -mios-version-min=16.0 -O2 -Wall -Wextra -Wno-unused-parameter -framework CoreFoundation)
 sign() {
-	if [ -n "${ENTITLEMENTS:-}" ]; then
-		codesign -s - -f --entitlements "$ENTITLEMENTS" "$1"
+	# NAME.ent beside NAME.c: that tool's own entitlements
+	local ent=${ENTITLEMENTS:-}
+	[ -z "$ent" ] && [ -f "$(basename "$1").ent" ] && ent=$(basename "$1").ent
+	if [ -n "$ent" ]; then
+		codesign -s - -f --entitlements "$ent" "$1"
 	else
 		codesign -s - -f "$1"
 	fi
