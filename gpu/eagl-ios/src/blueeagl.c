@@ -66,6 +66,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <signal.h>
@@ -165,10 +166,55 @@ my_renderer(void *server)
 	return renderer;
 }
 
+/*
+ * Metal mode's frame timeline (touch_lat=1 in /var/mobile/blueeagl.args or the boot-args): when each render_update
+ * began and how long it took, microseconds of mach_absolute_time, 32 frames a line so the log's rate limit keeps them
+ * all: "tl: m FIRST began:us began:us ..." (tools/jank.py reads them as eagl's "tl: g" lines).
+ */
+static int metal_timeline;
+static unsigned timeline_frames, timeline_count;
+static uint64_t timeline_began[32];
+static uint32_t timeline_us[32];
+
+static uint64_t
+now_us(void)
+{
+	static mach_timebase_info_data_t base;
+
+	if (base.denom == 0) {
+		mach_timebase_info(&base);
+	}
+	return mach_absolute_time() * base.numer / base.denom / 1000;
+}
+
+static void
+timeline_flush(void)
+{
+	char line[1024];
+	int n = snprintf(line, sizeof(line), "tl: m %u", timeline_frames - timeline_count);
+
+	for (unsigned i = 0; i < timeline_count && n < (int)sizeof(line) - 40; i++) {
+		n += snprintf(line + n, sizeof(line) - (size_t)n, " %llu:%u", (unsigned long long)timeline_began[i],
+		    timeline_us[i]);
+	}
+	say("%s\n", line);
+	timeline_count = 0;
+}
+
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
+	uint64_t began = metal_timeline ? now_us() : 0;
 	uintptr_t r = orig_render_update(server, update, flags);
+
+	if (metal_timeline) {
+		timeline_began[timeline_count] = began;
+		timeline_us[timeline_count] = (uint32_t)(now_us() - began);
+		timeline_frames++;
+		if (++timeline_count == 32) {
+			timeline_flush();
+		}
+	}
 
 	if (calls_render++ < 6) {
 		say("hakios: render_update -> %#lx (flags %#x)\n", r, flags ? *flags : 0);
@@ -716,6 +762,18 @@ blueeagl_init(void)
 		watch_for_faults();
 	}
 	if (window_server && metal_mode()) {
+		{
+			char words[256] = "";
+			FILE *f = fopen("/var/mobile/blueeagl.args", "r");
+
+			if (f != NULL) {
+				size_t got = fread(words, 1, sizeof(words) - 1, f);
+
+				words[got] = 0;
+				fclose(f);
+			}
+			metal_timeline = strstr(words, "touch_lat=1") != NULL || strstr(blog_bootargs(), "touch_lat=1") != NULL;
+		}
 		metal_no_cif10();
 		metal_device();
 		if (cache != NULL) {

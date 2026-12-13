@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Animation smoothness from eagl's timeline ("BLUEEAGL: tl: g N began US ...").
+"""Animation smoothness from eagl's timeline ("BLUEEAGL: tl: g N began US ...", or Metal mode's "tl: m").
 
   tools/jank.py RUN.txt ...
 
@@ -12,8 +12,13 @@ import sys
 
 print(f"{'run':28} {'anim':>5} {'smooth':>7} {'janky':>6} {'jank%':>6} {'lost ms':>8} {'worst':>6}")
 for path in sys.argv[1:]:
-    t = [int(m.group(1)) for m in map(re.compile(r'BLUEEAGL: tl: g \d+ began (\d+)').search,
-                                       open(path, errors='replace')) if m]
+    t = []
+    for line in open(path, errors='replace'):
+        m = re.search(r'BLUEEAGL: tl: g \d+ began (\d+)', line)
+        if m:
+            t.append(int(m.group(1)))
+        elif 'BLUEEAGL: tl: m ' in line:   # Metal mode: "tl: m FIRST began:us ..." (blueeagl.c)
+            t += [int(x.split(':')[0]) for x in line.split('tl: m ', 1)[1].split()[1:] if ':' in x]
     g = [(y - x) / 1000 for x, y in zip(t, t[1:])]
     anim = [x for x in g if 0 < x < 95]
     jank = [x for x in anim if x > 20]
