@@ -116,6 +116,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hakios.gl.h"
@@ -185,6 +186,18 @@ struct eagl;
 static int eagl_tracing;                /* this frame's calls are written down (boot-arg gltrace=FIRST-LAST) */
 static int frame_lines;                 /* boot-arg glframes=1: a line for every frame (see frame_end()) */
 static int latency_lines;               /* boot-arg touch_lat=1: when every frame began and ended (see frame_end()) */
+static uint64_t call_began_cpu_ns;
+static unsigned call_began_core;
+
+/* the core this thread is on now (the kernel keeps its number in TPIDR_EL0, machine_routines.c) */
+static unsigned
+this_core(void)
+{
+	uint64_t v;
+	__asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(v));
+	return (unsigned)(v & 7);
+}
+
 static uint64_t slow_calls_us;          /* boot-arg glslow=US: a line for every call that takes longer (eagl_leave()) */
 static uint64_t call_began_us;          /* (when the call in progress began) */
 static uint64_t now_us(void);
@@ -461,6 +474,8 @@ eagl_enter(struct eagl *e, unsigned offset)
 	e->calls++;
 	if (slow_calls_us != 0) {
 		call_began_us = now_us();
+		call_began_cpu_ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+		call_began_core = this_core();
 	}
 }
 
@@ -479,8 +494,11 @@ eagl_leave(struct eagl *e, unsigned offset)
 
 		/* "tl: slow NAME US at US, frame N": a call that took long, and when it ended (tools/frames.py) */
 		if (now - call_began_us >= slow_calls_us) {
-			say("tl: slow %s %llu at %llu, frame %u%s\n", eagl_slot_name(offset), now - call_began_us, now, e->frames + 1,
-			    e->in_frame ? "" : " (before its first draw)");
+			/* cpu US: of those, the thread on a core (the rest it waited); core A>B: where it began and ended (0-3 silver, 4-7 gold) */
+			say("tl: slow %s %llu at %llu, frame %u%s, cpu %llu, core %u>%u\n", eagl_slot_name(offset),
+			    now - call_began_us, now, e->frames + 1, e->in_frame ? "" : " (before its first draw)",
+			    (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - call_began_cpu_ns) / 1000, call_began_core,
+			    this_core());
 		}
 	}
 }

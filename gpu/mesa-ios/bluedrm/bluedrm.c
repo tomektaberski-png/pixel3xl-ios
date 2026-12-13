@@ -254,9 +254,9 @@ static pthread_mutex_t call_stats_lock = PTHREAD_MUTEX_INITIALIZER;
 static void
 call_slow(unsigned selector, uint64_t ns)
 {
-	void *frames[12];
-	int n = backtrace(frames, 12);
-	char line[900];
+	void *frames[24];
+	int n = backtrace(frames, 24);
+	char line[1400];
 	size_t used = (size_t)snprintf(line, sizeof(line), "bluedrm: slow sel 0x%02x %llu us:", selector,
 	    (unsigned long long)(ns / 1000));
 	for (int i = 1; i < n && used < sizeof(line) - 64; i++) {
