@@ -36,6 +36,7 @@ missing(const char *cls, const char *sel)
 int
 main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IONBF, 0);       /* (a crash loses nothing said) */
 	@autoreleasepool {
 		const char *cache = "/var/mobile/Library/Caches/bluemetal";
 		mkdir("/var/mobile/Library/Caches", 0755);
@@ -59,17 +60,19 @@ main(int argc, char **argv)
 		}
 		/*
 		 * Metal makes its device array on the first look at the devices (with none found here); MTLAddDevice
-		 * before that asserts _deviceArray != NULL (20H392, line 833). So: look, then add.
+		 * before that asserts _deviceArray != NULL (20H392, line 833). On iOS 16 the look is
+		 * MTLCreateSystemDefaultDevice: MTLCopyAllDevices is macOS's, weakly bound to nothing here.
 		 */
-		NSArray *before = MTLCopyAllDevices();
-		printf("metal-register: before: %lu device(s), default %s\n", (unsigned long)before.count,
-		    MTLCreateSystemDefaultDevice() ? "some" : "nil");
+		NSArray *(*copy_all)(void) = (NSArray * (*)(void)) dlsym(RTLD_DEFAULT, "MTLCopyAllDevices");
+		id<MTLDevice> before = MTLCreateSystemDefaultDevice();
+		printf("metal-register: before: default %s; MTLCopyAllDevices %s\n", before ? before.name.UTF8String : "nil",
+		    copy_all ? "present" : "absent");
 		add(dev);
 		id<MTLDevice> sys = MTLCreateSystemDefaultDevice();
-		NSArray *all = MTLCopyAllDevices();
-		printf("metal-register: MTLAddDevice done; system default %s (%s), %lu device(s) listed%s\n",
-		    sys ? sys.name.UTF8String : "nil", sys == dev ? "ours" : "NOT ours", (unsigned long)all.count,
-		    [all containsObject:dev] ? ", ours among them" : ", ours NOT among them");
+		NSArray *all = copy_all ? copy_all() : nil;
+		printf("metal-register: MTLAddDevice done; system default %s (%s); %s\n", sys ? sys.name.UTF8String : "nil",
+		    sys == dev ? "ours" : "NOT ours",
+		    !all ? "no device list to read" : [all containsObject:dev] ? "ours in the device list" : "ours NOT in the device list");
 
 		NSMutableArray *paths = [NSMutableArray array];
 		for (int i = 1; i < argc; i++)
