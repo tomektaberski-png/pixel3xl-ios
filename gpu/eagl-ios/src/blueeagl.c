@@ -449,6 +449,25 @@ metal_missing(const char *cls, const char *sel)
 	}
 }
 
+/* Every problem the frontend notes, whole (the kernel's log keeps 200-odd characters of a line): appended to METAL_LOG */
+#define METAL_LOG               "/var/mobile/blueeagl.metal.log"
+
+static void
+metal_problem(const char *text)
+{
+	int fd = open(METAL_LOG, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+
+	if (fd >= 0) {
+		char head[64];
+		int n = snprintf(head, sizeof(head), "[%d] ", getpid());
+
+		write(fd, head, (size_t)n);
+		write(fd, text, strlen(text));
+		write(fd, "\n", 1);
+		close(fd);
+	}
+}
+
 static int
 metal_mode(void)
 {
@@ -484,6 +503,22 @@ metal_device(void)
 	if (open_device == NULL) {
 		say("metal: OFF: no native_bridge_metal_open in " METAL_LIBRARY "\n");
 		return 0;
+	}
+	{
+		void (**problem_hook)(const char *) = (void (**)(const char *))dlsym(bridge, "native_bridge_metal_problem_hook");
+
+		if (problem_hook != NULL) {
+			*problem_hook = metal_problem;
+		}
+	}
+	/* the frontend's journal of every pipeline made or refused, with its formats and functions:
+	 * /private/var/tmp/NativeAdrenoMetal.trace/pipelines-PID.log (boot-arg blueeagl_metal_journal=0: none) */
+	{
+		const char *journal = blog_bootarg("blueeagl_metal_journal");
+
+		if (journal == NULL || journal[0] != '0') {
+			setenv("SHENG_LOG_GPU", "1", 0);
+		}
 	}
 	mkdir("/private/var/mobile/Library/Caches", 0755);
 	mkdir(METAL_CACHE, 0755);
