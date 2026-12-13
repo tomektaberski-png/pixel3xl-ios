@@ -1,0 +1,16 @@
+AdrenoMetal (pixel3-ios): take iOS 16's _MTLDevice whatever its size, as the arm64e build does.
+
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -7063,7 +7063,10 @@
+ #if defined(__arm64e__)
+  if(!base){NBLOG(@"native-metal: no _MTLDevice");return nil;}
+ #else
+- if(!base || class_getInstanceSize(base)!=536){NBLOG(@"native-metal: unexpected _MTLDevice ABI");return nil;}
++ // pixel3-ios: iOS 16's _MTLDevice has another size; the subclass adds no instance variables and reads none of the base's
++ // (as on the arm64e build), so any size is taken and only logged.
++ if(!base){NBLOG(@"native-metal: no _MTLDevice");return nil;}
++ if(class_getInstanceSize(base)!=536)NBLOG(@"native-metal: _MTLDevice is %zu bytes (iPadOS 17: 536)",class_getInstanceSize(base));
+ #endif
+ #endif
+  if(!base)base=[NSObject class];

@@ -44,6 +44,13 @@ if [ ! -f "$M2V/.bluemetal-patched" ]; then
 	done
 	touch "$M2V/.bluemetal-patched"
 fi
+# ours, to the frontend for iOS 16 (gpu/metal/frontend-patches)
+if [ ! -f "$AM/.bluemetal-patched" ]; then
+	for p in "$H"/frontend-patches/*.patch; do
+		git -C "$AM" apply "$p"
+	done
+	touch "$AM/.bluemetal-patched"
+fi
 M2V_REV=$(git -C "$M2V" rev-parse HEAD)
 AM_REV=$(git -C "$AM" rev-parse HEAD)
 
