@@ -123,6 +123,10 @@ log "metal-triangle"
 "${CXX[@]}" -O2 -std=c++17 -fobjc-arc -I "$B" -x objective-c++ "$H/test/metal-triangle.mm" \
 	-x none "$O/bluemetal-unstripped.dylib" -framework Foundation -framework Metal -o "$O/metal-triangle"
 codesign -f -s - "$O/metal-triangle"
+log "metal-register"
+"${CXX[@]}" -O2 -std=c++17 -fobjc-arc -x objective-c++ "$H/test/metal-register.mm" \
+	-x none "$O/bluemetal-unstripped.dylib" -framework Foundation -framework Metal -o "$O/metal-register"
+codesign -f -s - "$O/metal-register"
 
 # ---- checks ------------------------------------------------------------------------------
 xcrun vtool -show-build "$O/bluemetal.dylib" | grep -q "minos $MIN" || { echo "bluemetal.dylib: minos is not $MIN"; exit 1; }
@@ -131,7 +135,7 @@ xcrun dyldinfo -dylibs "$O/bluemetal.dylib" 2>/dev/null || xcrun otool -L "$O/bl
 {
 	echo "bluemetal for iOS arm64 (minos $MIN), $(date '+%Y-%m-%d %H:%M')"
 	echo "AdrenoMetal $AM_REV, metal2vulkan $M2V_REV (+15 patches), runtime $RUNTIME_ID, Rust $RUST"
-	for f in bluemetal.dylib bluemetal-unstripped.dylib metal-triangle shaders.metallib; do
+	for f in bluemetal.dylib bluemetal-unstripped.dylib metal-triangle metal-register shaders.metallib; do
 		printf '%-28s %10d bytes\n' "$f" "$(stat -f %z "$O/$f")"
 	done
 } | tee "$O/sizes.txt"

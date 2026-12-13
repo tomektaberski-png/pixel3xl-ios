@@ -68,5 +68,6 @@ jobs:
             gpu/metal/out/bluemetal.dylib
             gpu/metal/out/bluemetal-unstripped.dylib
             gpu/metal/out/metal-triangle
+            gpu/metal/out/metal-register
             gpu/metal/out/shaders.metallib
             gpu/metal/out/sizes.txt
