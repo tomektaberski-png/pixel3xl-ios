@@ -854,6 +854,14 @@ surface_shared(struct eagl *e, struct image *image)
 #define STRIPES         4
 static int still_seldom = 1;
 /*
+ * 2026-12-13: a new picture starts still (looked at every STILL_EVERY frames) instead of every frame for its first
+ * STILL_LOOKS: opening and closing apps (tools/appcycle.sh, 6 of each) added up 4.7 GB in 1.6 s of the drawing thread --
+ * every picture an app's opening brings, every frame of the animation -- and the sums found no change at all that the
+ * seed had not told of. A picture whose sum does change is looked at every frame from then on, as before.
+ * Boot-arg glfresh=1: the old way.
+ */
+static int fresh_every_frame;
+/*
  * (touch_lat=1) this frame's looks at pictures' memory, for the "tl: h" line: bytes added up and the microseconds it took,
  * and the changes seen by the sum alone (no seed moved) -- of pictures CoreAnimation made surfaces around (wrapped), and
  * of the others -- against those the seed told of.
@@ -952,12 +960,15 @@ surface_changed(struct eagl *e, struct image *image)
 		image->unchanged += image->unchanged < still;
 		return false;
 	}
-	if (image->sum != 0 || image->unchanged != 0) {         /* (not the first look, when attached) */
-		if (image->wrapped) {
-			sum_seen_wrapped++;
-		} else {
-			sum_seen_other++;
-		}
+	if (image->sum == 0 && image->unchanged == 0) {         /* the first look, when attached */
+		image->sum = sum;
+		image->unchanged = fresh_every_frame ? 0 : still;
+		return true;
+	}
+	if (image->wrapped) {
+		sum_seen_wrapped++;
+	} else {
+		sum_seen_other++;
 	}
 	image->sum = sum;
 	image->unchanged = 0;
@@ -4948,6 +4959,7 @@ install(void)
 		target_carry_on = strstr(arguments, "glcarry=0") == NULL;
 		latency_lines = strstr(arguments, "touch_lat=1") != NULL;
 		still_seldom = strstr(arguments, "glstill=0") == NULL;
+		fresh_every_frame = strstr(arguments, "glfresh=1") != NULL;
 		if ((argument = strstr(arguments, "glprof=")) != NULL) {
 			prof_us = (unsigned)strtoul(argument + 7, NULL, 10);    /* (frame_begin() starts the profile: prof_main()) */
 		}
