@@ -22,12 +22,12 @@ jobs:
   build:
     # The scripts name Xcode 15.4 (the author's Mac); macos-14 runners are gone, so
     # macos-15's oldest Xcode (16.0), as xnu.yml. Everything is built for iOS 16.0.
-    # Both runner pools at once: the arm64 pool is often queued for a long time, and the
+    # Three runner pools at once (macos-26 too): the arm64 pool is often queued for a long time, and the
     # output (iOS arm64) is the same from either; use whichever artifact comes first.
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
+        runner: [macos-15, macos-15-intel, macos-26]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
