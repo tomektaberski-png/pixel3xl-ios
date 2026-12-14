@@ -789,6 +789,82 @@ metal_no_overdrive(void)
 }
 
 /*
+ * Surface watch (/var/mobile/blueeagl.surf): Display::render_display gets the framebuffer surface from the
+ * display's virtual at +0x1c8, and redraws the whole display when the surface's flag bit 33 (+0x38, 40
+ * bits) is set, clearing it after. Every 5 s: "surf 5s: N gets, N with the whole-redraw flag, N new
+ * surfaces, fourcc", GL and Metal mode alike: why Metal mode redraws everything.
+ */
+#define DISPLAY_SURFACE_SLOT    0x1c8
+#define VT_SURF_DISPLAYS        { 0x1d5b29df0UL, 0x1d5b2a5c0UL, 0x1d5b38788UL, 0x1d5b37f58UL }
+static uintptr_t surf_tables[4], surf_origs[4];
+static unsigned surf_gets, surf_full, surf_new, surf_fourcc;
+static uintptr_t surf_seen[8];
+static uint64_t surf_said;
+
+static uintptr_t
+my_display_surface(uintptr_t display, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
+{
+	uintptr_t vt = *(uintptr_t *)display, orig = 0, surface;
+
+	for (unsigned i = 0; i < 4; i++)
+		if (surf_tables[i] != 0 && vt == surf_tables[i] + 0x10 + slide)
+			orig = surf_origs[i];
+	if (orig == 0) {
+		say("surf: a display of an unknown table %#lx\n", (unsigned long)(vt - slide));
+		return 0;
+	}
+	surface = ((uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))orig)(display, a1, a2, a3, a4);
+	if (surface != 0) {
+		uint64_t flags = *(uint32_t *)(surface + 0x38) | (uint64_t)*(uint8_t *)(surface + 0x3c) << 32;
+		unsigned i;
+
+		surf_gets++;
+		surf_full += (flags >> 33) & 1;
+		surf_fourcc = *(uint32_t *)(surface + 0x20);
+		for (i = 0; i < 8 && surf_seen[i] != surface; i++)
+			;
+		if (i == 8) {
+			surf_new++;
+			memmove(surf_seen + 1, surf_seen, sizeof(surf_seen) - sizeof(surf_seen[0]));
+			surf_seen[0] = surface;
+		}
+	}
+	if (now_us() - surf_said > 5000000) {
+		say("surf 5s: %u gets, %u with the whole-redraw flag, %u new surfaces, fourcc %.4s, last %#lx\n", surf_gets,
+		    surf_full, surf_new, (const char *)&surf_fourcc, (unsigned long)surface);
+		surf_gets = surf_full = surf_new = 0;
+		surf_said = now_us();
+	}
+	return surface;
+}
+
+static void
+surface_watch(void)
+{
+	static const uintptr_t tables[] = VT_SURF_DISPLAYS;
+	char what[48];
+
+	if (access("/var/mobile/blueeagl.surf", F_OK) != 0)
+		return;
+	for (unsigned t = 0; t < 4; t++) {
+		uintptr_t slot = VSLOT(tables[t], DISPLAY_SURFACE_SLOT), entry = *(const uintptr_t *)(slot + slide);
+
+		if (entry - slide < 0x188285f84UL || entry - slide >= 0x188285f84UL + 0x2c9a08UL) {
+			say("surf: table %u +0x1c8 holds %#lx, not QuartzCore's code; left alone\n", t, (unsigned long)(entry - slide));
+			continue;
+		}
+
+		snprintf(what, sizeof(what), "display surface (table %u)", t);
+		surf_tables[t] = tables[t];
+		surf_origs[t] = entry;
+		if (replace_virtual(what, slot, entry - slide, (void *)my_display_surface) == NULL)
+			surf_origs[t] = 0;
+		else
+			say("surf: table %u +0x1c8 was %#lx\n", t, (unsigned long)(entry - slide));
+	}
+}
+
+/*
  * The extended-range pipelines CoreAnimation warms up. MetalContext makes, at its start, pipelines for every format
  * it might draw into -- BGRA8, RGBA16F, 551 and the deep framebuffer's 'b3a8' (550, RGB10A8_2P_XR10) -- even where
  * the display's framebuffer is BGRA8 (the journal of the third run: CADeviceUseCIF10 was already NO), and aborts when
@@ -1034,6 +1110,7 @@ blueeagl_init(void)
 		metal_no_cif10();
 		if (words_overdrive == 0)
 			metal_no_overdrive();
+		surface_watch();
 		metal_device();
 		if (metal_timeline)
 			timeline_watch_commits();
@@ -1062,6 +1139,7 @@ blueeagl_init(void)
 			say("no shared cache range: window server hooks left out\n");
 		} else {
 			window_server_hooks();
+			surface_watch();
 		}
 	}
 	say("ON in %s: EAGLContext is ours (cache slide %#lx)\n", name, slide);
