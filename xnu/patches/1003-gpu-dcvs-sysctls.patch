@@ -1,0 +1,51 @@
+Pixel 3 XL: GPU clock governor settings as sysctls
+
+kern.bluegpu_dcvs_{min,max,target,boost,boost_ms} (the boot-args of the same
+names, read every governor tick) and kern.bluegpu_busy_pct (read only), so
+the GPU clock during animations can be tuned without a boot per value. The
+busy target is clamped to 20-95 where it is used.
+
+--- a/bsd/dev/blueline_gpu.c	2026-12-14 16:14:30.983351564 +0100
++++ b/bsd/dev/blueline_gpu.c	2026-12-14 16:14:31.016275595 +0100
+@@ -458,6 +458,7 @@
+ #include "blueline_gpu_core.h"		/* 0153: the GPU user interface's view of this file */
+ #include <kern/sched_prim.h>		/* assert_wait_deadline, clear_wait (0151) */
+ #include <sys/proc.h>			/* proc_selfname (0995) */
++#include <sys/sysctl.h>			/* kern.bluegpu_dcvs_* (1003) */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void ml_io_unmap(vm_offset_t, vm_size_t);	/* osfmk/arm64/machine_routines.c */
+@@ -4765,6 +4766,23 @@
+ }
+ 
+ /* bluegpu_dcvs=1: every >= 100 ms (on presents), busy % -> the level that would run it at the target busy. */
++/*
++ * 1003: the GPU clock governor's settings at run time (they were boot-args only), so the clock under
++ * animations can be measured and tuned without a boot each time. Read every tick.
++ */
++SYSCTL_INT(_kern, OID_AUTO, bluegpu_dcvs_min, CTLFLAG_RW | CTLFLAG_LOCKED, &rs.dcvs_min, 0,
++    "GPU clock floor, MHz (boot-arg bluegpu_dcvs_min)");
++SYSCTL_INT(_kern, OID_AUTO, bluegpu_dcvs_max, CTLFLAG_RW | CTLFLAG_LOCKED, &rs.dcvs_max, 0,
++    "GPU clock ceiling, MHz (bluegpu_dcvs_max)");
++SYSCTL_INT(_kern, OID_AUTO, bluegpu_dcvs_target, CTLFLAG_RW | CTLFLAG_LOCKED, &rs.dcvs_target, 0,
++    "busy % the governor aims for, 20-95 (bluegpu_dcvs_target)");
++SYSCTL_INT(_kern, OID_AUTO, bluegpu_dcvs_boost, CTLFLAG_RW | CTLFLAG_LOCKED, &rs.dcvs_boost, 0,
++    "GPU clock after a touch, MHz (bluegpu_dcvs_boost)");
++SYSCTL_INT(_kern, OID_AUTO, bluegpu_dcvs_boost_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &rs.dcvs_boost_ms, 0,
++    "how long the touch boost lasts, ms (bluegpu_dcvs_boost_ms)");
++SYSCTL_UINT(_kern, OID_AUTO, bluegpu_busy_pct, CTLFLAG_RD | CTLFLAG_LOCKED, &rs.busy_pct, 0,
++    "GPU busy % in the last governor window");
++
+ static void
+ rs_dcvs_tick(void)
+ {
+@@ -4805,7 +4823,8 @@
+ 	if (lmax > lmin && gpu_khz[lmax] > (uint32_t)rs.dcvs_max * 1000u) {
+ 		lmax--;
+ 	}
+-	uint64_t want = (uint64_t)gpu_khz[gx.perf] / 1000 * rs.busy_pct / (uint32_t)rs.dcvs_target;
++	int target = MIN(MAX(rs.dcvs_target, 20), 95);	/* 1003: settable at run time */
++	uint64_t want = (uint64_t)gpu_khz[gx.perf] / 1000 * rs.busy_pct / (uint32_t)target;
+ 	int l = lmin;
+ 	while (l < lmax && gpu_khz[l] < want * 1000) {
+ 		l++;
