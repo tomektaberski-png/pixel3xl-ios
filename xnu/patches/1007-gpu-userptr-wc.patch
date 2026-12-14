@@ -10,9 +10,8 @@ CPU_PREP clean nothing. A per-page count keeps a page write-combined
 until the last BO holding it is freed (bluedrm reuses closed BOs' memory
 while the kernel may still park the old BO); then it is made cacheable
 again and invalidated. Read-only ranges keep the old cleaning.
-
 diff --git iokit/Kernel/arm/BlueGPUUserClient.cpp iokit/Kernel/arm/BlueGPUUserClient.cpp
-index 8a9c059..e42bc49 100644
+index 8a9c059..7a8b7ec 100644
 --- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
 +++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
 @@ -62,6 +62,7 @@
@@ -90,13 +89,13 @@ index 8a9c059..e42bc49 100644
 +			}
 +			if (on) {
 +				if (bg_wc_ref[pn]++ == 0) {
-+					flush_dcache64(pa, PAGE_SIZE, TRUE);
++					flush_dcache64(pa, (unsigned)PAGE_SIZE, TRUE);
 +					pmap_set_cache_attributes(pn, VM_WIMG_WCOMB);
-+					flush_dcache64(pa, PAGE_SIZE, TRUE);
++					flush_dcache64(pa, (unsigned)PAGE_SIZE, TRUE);
 +				}
 +			} else if (bg_wc_ref[pn] != 0 && --bg_wc_ref[pn] == 0) {
 +				pmap_set_cache_attributes(pn, VM_WIMG_DEFAULT);
-+				flush_dcache64(pa, PAGE_SIZE, TRUE);
++				flush_dcache64(pa, (unsigned)PAGE_SIZE, TRUE);
 +			}
 +		}
 +	}
@@ -142,7 +141,7 @@ index 8a9c059..e42bc49 100644
 +		uint64_t t0 = mach_absolute_time();
 +		b->wc = bg_uptr_wc(b, true);
 +		g.wc_ns += bg_abs_ns(t0);
-+		g.n_wc += b->wc;
++		g.n_wc += b->wc ? 1u : 0u;
 +	}
  	IOReturn ret = bg_import_map(b, md, a->size, ro);
  	if (ret == kIOReturnSuccess) {
