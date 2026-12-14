@@ -5,11 +5,12 @@ submit cleaned and invalidated each of them whole: ~10 GB per 5 s, ~0.9 s
 of CPU (1006's counter). Most are never written by the CPU after the first
 time. With kern.bluegpu_uptr_dirty=1 a submit cleans only the pages whose
 VM modified bit is set, clearing it first (the mappings go read-only, so
-the next write sets it again). Off at boot: an earlier version of 1007
-(write-combined pages via pmap_set_cache_attributes) panicked.
-
+the next write sets it again). An earlier version of 1007
+(write-combined pages via pmap_set_cache_attributes) panicked. Now on by default:
+A/B in one boot (sysctl, 4 app cycles each, untouched): stutter
+12.2% and 11.3% off, 2.7% and 3.3% on; GEM_SUBMIT 5.3 ms -> 0.7 ms.
 diff --git bsd/dev/blueline_gpu_mem.c bsd/dev/blueline_gpu_mem.c
-index f349fae..d6b3adc 100644
+index f349fae..d037282 100644
 --- a/bsd/dev/blueline_gpu_mem.c
 +++ b/bsd/dev/blueline_gpu_mem.c
 @@ -35,6 +35,12 @@
@@ -17,9 +18,9 @@ index f349fae..d6b3adc 100644
  #include <vm/vm_kern.h>
  #include "blueline_gpu_core.h"
 +#include <sys/sysctl.h>
-+/* 1007: clean only the USERPTR pages the CPU wrote (BlueGPUUserClient.cpp). Off at boot; sysctl
-+ * kern.bluegpu_uptr_dirty=1 turns it on at run time. */
-+int bluegpu_uptr_dirty = 0;
++/* 1007: clean only the USERPTR pages the CPU wrote (BlueGPUUserClient.cpp). On by default (A/B in
++ * one boot: stutter 12.2/11.3% -> 2.7/3.3%, GEM_SUBMIT 5.3 -> 0.7 ms); kern.bluegpu_uptr_dirty=0: whole BOs. */
++int bluegpu_uptr_dirty = 1;
 +SYSCTL_INT(_kern, OID_AUTO, bluegpu_uptr_dirty, CTLFLAG_RW | CTLFLAG_LOCKED, &bluegpu_uptr_dirty, 0,
 +    "1007: at a submit, clean only the USERPTR pages modified since their last clean");
  
