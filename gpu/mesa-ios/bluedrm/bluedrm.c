@@ -367,6 +367,11 @@ call_account(unsigned selector, uint64_t t0)
 		call_slow(selector, ns);
 }
 
+/* The newest fence known retired (see note_retired); declared here for call()'s WAIT_FENCE shortcut. */
+static uint32_t retired_hint;
+static bool retired_known;
+static void note_retired(uint32_t fence);
+
 static int
 call(unsigned selector, void *data, size_t size)
 {
@@ -387,12 +392,30 @@ call(unsigned selector, void *data, size_t size)
 		m->retained = 1;
 		return 0;
 	}
+	if (selector == BLUE_GPU_SEL_WAIT_FENCE && size == sizeof(struct drm_msm_wait_fence)) {
+		/*
+		 * 2026-12-14: freedreno asks "is this BO idle?" (WAIT_FENCE, timeout 0) for every BO it takes
+		 * from its cache and every fence it tests: 14000 kernel calls a second in backboardd during
+		 * app open/close animations, 1.6-2.2 s of its time per 5 s. The ring retires in order (one
+		 * global sequence), so a fence at or below the newest one known retired is retired: answered
+		 * here. Counted as pseudo-selector 0x7e in the 5 s stats.
+		 */
+		uint32_t f = ((struct drm_msm_wait_fence *)data)->fence;
+		if (__atomic_load_n(&retired_known, __ATOMIC_ACQUIRE) &&
+		    (int32_t)(f - __atomic_load_n(&retired_hint, __ATOMIC_ACQUIRE)) <= 0) {
+			if (call_stats_on)
+				call_account(0x7e, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+			return 0;
+		}
+	}
 	uint64_t t0 = call_stats_on ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 	kern_return_t result = IOConnectCallStructMethod(connection, selector, data, size, data, &returned);
 	if (call_stats_on)
 		call_account(selector, t0);
 
 	TRACE("sel 0x%02x size %zu -> 0x%x\n", selector, size, result);
+	if (result == kIOReturnSuccess && selector == BLUE_GPU_SEL_WAIT_FENCE && size == sizeof(struct drm_msm_wait_fence))
+		note_retired(((struct drm_msm_wait_fence *)data)->fence);
 	switch (result) {
 	case kIOReturnSuccess:          return 0;
 	case kIOReturnNoMemory:         return ENOMEM;
@@ -741,8 +764,6 @@ fence_done(uint32_t fence, uint32_t queue, int64_t deadline)
  * syncobj_poll used to ask the kernel (WAIT_FENCE, timeout 0) about each pending point of each
  * syncobj: hundreds of calls a frame from metal2vulkan's completion thread, half a core.
  */
-static uint32_t retired_hint;
-static bool retired_known;
 
 static void
 note_retired(uint32_t fence)
