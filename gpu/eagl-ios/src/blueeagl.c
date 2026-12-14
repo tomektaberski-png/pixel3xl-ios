@@ -356,6 +356,23 @@ static int ru_log = -1;
 static char ru_line[1024];
 static int ru_len, ru_count;
 
+#define SHAPE_AREA              0x1882e3edcUL   /* CA::Shape::area() const */
+#define SHAPE_AREA_INSN         0xaa0003e8U     /* mov x8, x0 */
+
+/* the area (pixels) of an update's shape, Update +0x10; ~0 when it cannot be read */
+static unsigned long
+update_area(void *update)
+{
+	uintptr_t shape;
+
+	if (slide == 0 || *(const uint32_t *)(SHAPE_AREA + slide) != SHAPE_AREA_INSN)
+		return ~0UL;
+	shape = *(const uintptr_t *)((const char *)update + 0x10);
+	if (shape == 0)
+		return 0;
+	return ((unsigned long (*)(uintptr_t))(SHAPE_AREA + slide))(shape);
+}
+
 static void
 ru_record(uint64_t began, uint32_t us, unsigned before, unsigned after, uintptr_t r)
 {
@@ -376,11 +393,18 @@ my_render_update(void *server, void *update, unsigned *flags)
 		ru_log = access("/var/mobile/blueeagl.ru", F_OK) == 0;
 	uint64_t began = metal_timeline || ru_log ? now_us() : 0;
 	unsigned before = flags ? *flags : 0;
+	unsigned long area_before = ru_log && update != NULL ? update_area(update) : 0;
 
 	uintptr_t r = orig_render_update(server, update, flags);
 
-	if (ru_log)
-		ru_record(began, (uint32_t)(now_us() - began), before, flags ? *flags : 0, r);
+	if (ru_log) {
+		/* the last field: the update's shape in kilopixels before and after ("a/b"), in place of the answer */
+		unsigned long area_after = update != NULL ? update_area(update) : 0;
+
+		(void)r;
+		ru_record(began, (uint32_t)(now_us() - began), before, flags ? *flags : 0,
+		    (uintptr_t)((area_before / 1000) << 16 | ((area_after / 1000) & 0xffff)));
+	}
 
 	if (metal_timeline) {
 		uint32_t us = (uint32_t)(now_us() - began);
