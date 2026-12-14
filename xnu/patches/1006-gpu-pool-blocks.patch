@@ -1,0 +1,97 @@
+Pixel 3 XL: the GPU pool in 2 MiB blocks; userptr cleans in the 5 s stats
+
+Measured with 1005: one GPU job of the UI ran 5-9 ms (up to 25), and only
+6% faster at 710 MHz than at 520: the GPU waits on memory, not on its ALUs.
+The pool (physically contiguous, mapped linearly) was mapped with 4K
+pages, and the SMMU walks its tables uncached, so a screen-sized buffer
+(1-2 pages per row) costs thousands of walks per pass. The pool's L2 now
+holds 2 MiB block descriptors, as the framebuffer's already do; if ATS
+says they do not translate, the L2 goes back to the 4K L3s (still built).
+
+Also: the time and bytes of the userptr cleans at submit (bluedrm's own
+memory, used when the pool is full), which the "cache cleans" count of
+0162 left out: GEM_SUBMIT took 4.7 ms on average with 0 counted cleans.
+
+diff --git bsd/dev/blueline_gpu_mem.c bsd/dev/blueline_gpu_mem.c
+index d48eef2..f349fae 100644
+--- a/bsd/dev/blueline_gpu_mem.c
++++ b/bsd/dev/blueline_gpu_mem.c
+@@ -192,9 +192,16 @@ blue_gmem_init(void)
+ 	 * the tables in the carve-out and in XNU memory alike, while 0147's
+ 	 * L2 -> L3 -> page tables translate.
+ 	 */
++	/*
++	 * 1006: the L3s are still filled, but the L2 points at them only if 2 MiB blocks do not translate
++	 * (checked by ATS below). Those faults were most likely the TTBR1 split 0153 fixed (the same PAR
++	 * 0xa03); the framebuffer's 2 MiB blocks (dr_fb_map) translate. With 4K pages each 1125-pixel row
++	 * of a screen-sized buffer is 1-2 pages, so a pass over one walks the tables (uncached) thousands
++	 * of times: the GPU's jobs took 5-9 ms whatever its clock.
++	 */
+ 	for (uint64_t o = GM_META; o < size; o += GM_BLK) {
+ 		uint64_t l3 = GT_POOL_L3 + (o / GM_BLK) * 0x1000ull;
+-		gm_tab(GT_POOL_L2)[o / GM_BLK] = blue_gpu_core_pte(gm.tpa + l3, BLUE_PTE_TABLE);
++		gm_tab(GT_POOL_L2)[o / GM_BLK] = blue_gpu_core_pte(base + o, BLUE_PTE_BLOCK);
+ 		for (uint64_t p = 0; p < GM_BLK; p += 0x1000) {
+ 			gm_tab(l3)[p / 0x1000] = blue_gpu_core_pte(base + o + p, BLUE_PTE_PAGE);
+ 		}
+@@ -220,11 +227,22 @@ blue_gmem_init(void)
+ 	    (unsigned long long)gm_tab(GT_POOL_L2)[1], (unsigned long long)gm_tab(GT_IMP_L2)[0]);
+ 	bool a = blue_gpu_core_ats((uint32_t)(BLUE_GMEM_POOL_GVA + GM_META), base + GM_META);
+ 	bool b = blue_gpu_core_ats((uint32_t)(BLUE_GMEM_POOL_GVA + size - 0x1000), base + size - 0x1000);
++	bool blocks = a && b;
++	if (!blocks) {
++		printf("BLUEGPU UAPI: pool: 2 MiB blocks do not translate (ATS); 4K pages instead\n");
++		for (uint64_t o = GM_META; o < size; o += GM_BLK) {
++			gm_tab(GT_POOL_L2)[o / GM_BLK] = blue_gpu_core_pte(gm.tpa + GT_POOL_L3 + (o / GM_BLK) * 0x1000ull,
++			    BLUE_PTE_TABLE);
++		}
++		(void)blue_gpu_core_tlbi();
++		a = blue_gpu_core_ats((uint32_t)(BLUE_GMEM_POOL_GVA + GM_META), base + GM_META);
++		b = blue_gpu_core_ats((uint32_t)(BLUE_GMEM_POOL_GVA + size - 0x1000), base + size - 0x1000);
++	}
+ 	printf("BLUEGPU UAPI: pool %u MiB at pa %#llx..%#llx (unmanaged, CPU write-combined at %p), GPU VA %#llx..%#llx"
+-	    " (L1[2], 4K pages), imports at GPU VA %#llx..%#llx (L1[3], 4K); ATS %s\n", mb,
++	    " (L1[2], %s), imports at GPU VA %#llx..%#llx (L1[3], 4K); ATS %s\n", mb,
+ 	    (unsigned long long)base, (unsigned long long)(base + size), (void *)gm.kva,
+ 	    (unsigned long long)(BLUE_GMEM_POOL_GVA + GM_META), (unsigned long long)(BLUE_GMEM_POOL_GVA + size),
+-	    (unsigned long long)BLUE_GMEM_IMP_GVA, (unsigned long long)(BLUE_GMEM_IMP_GVA + BLUE_GMEM_IMP_SIZE),
++	    blocks ? "2M blocks" : "4K pages", (unsigned long long)BLUE_GMEM_IMP_GVA, (unsigned long long)(BLUE_GMEM_IMP_GVA + BLUE_GMEM_IMP_SIZE),
+ 	    a && b ? "ok" : "WRONG");
+ 	return true;
+ }
+diff --git iokit/Kernel/arm/BlueGPUUserClient.cpp iokit/Kernel/arm/BlueGPUUserClient.cpp
+index d5422fe..8a9c059 100644
+--- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
++++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+@@ -143,6 +143,8 @@ static struct {
+ 	uint32_t n_timed, n_woke;
+ 	uint64_t q_ticks, run_ticks, wake_ticks, q_max, run_max, wake_max;
+ 	uint64_t clean_ns, clean_bytes;  /* 0162: CPU cache maintenance of imports at submit */
++	uint32_t n_uclean;               /* 1006: and of userptr BOs (bluedrm's own memory) */
++	uint64_t uclean_ns, uclean_bytes;
+ 	uint32_t n_clean;
+ } g;
+ 
+@@ -813,7 +815,11 @@ again:
+ 		} else if (b->kind == BG_UPTR) {
+ 			/* NOSYNC (bluedrm: memory the CPU never touches after its first submit): cleaned once */
+ 			if (!(bos[i].flags & BLUE_GPU_SUBMIT_BO_NOSYNC) || b->t_clean == 0) {
++				uint64_t t0 = mach_absolute_time();
+ 				bg_import_cache(b, true);
++				g.uclean_ns += bg_abs_ns(t0);
++				g.uclean_bytes += b->size;
++				g.n_uclean++;
+ 				b->t_clean = mach_absolute_time();
+ 			}
+ 		}
+@@ -1101,6 +1107,10 @@ bg_stats(void)
+ 	    g.n_submit, g.n_ib, g.n_wait, g.wait_ns / 1000, g.n_clean, g.clean_bytes >> 20, g.clean_ns / 1000, g.n_ring_full, g.n_busy, g.n_new, g.n_close, g.nconn,
+ 	    g.nbo_live, g.nzombie, (uint64_t)mi.free_granules * BLUE_GMEM_GRANULE >> 20, mi.pool_size >> 20,
+ 	    (uint64_t)mi.low_free * BLUE_GMEM_GRANULE >> 20, g.last_seq, bg_retired(), g.dead ? "; DEAD (hang)" : "");
++	printf("BLUEGPU UAPI 5s userptr: %u cleans at submits (%llu MiB, %llu us)\n", g.n_uclean, g.uclean_bytes >> 20,
++	    g.uclean_ns / 1000);
++	g.n_uclean = 0;
++	g.uclean_ns = g.uclean_bytes = 0;
+ 	if (g.n_timed != 0) {
+ 		/* ticks of 19.2 MHz -> us: x 10 / 192 */
+ 		printf("BLUEGPU UAPI 5s jobs: %u timed: queue avg %llu max %llu us, run avg %llu max %llu us; %u waiters woke"
