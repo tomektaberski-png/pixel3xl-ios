@@ -10,8 +10,16 @@ write-combined); the GPU tables get room for 128 pool L3s. The default stays
 32 MiB; bluegpu_pool_mb=128 asks for more.
 
 --- a/bsd/dev/blueline_gpu_mem.c	2026-12-14 18:06:59.465858210 +0100
-+++ b/bsd/dev/blueline_gpu_mem.c	2026-12-14 18:06:59.483062329 +0100
-@@ -46,13 +46,14 @@
++++ b/bsd/dev/blueline_gpu_mem.c	2026-12-14 19:38:53.366425272 +0100
+@@ -37,6 +37,7 @@
+ #include "blueline_gpu_core.h"
+ 
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);	/* osfmk/arm64/machine_routines.c */
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);	/* 1004: kernel_map, no io_submap limit */
+ extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
+ extern boolean_t pmap_valid_address(uint64_t);			/* osfmk/arm/pmap/pmap.h */
+ extern void pmap_set_cache_attributes(ppnum_t, unsigned int);	/* osfmk/vm/pmap.h, kernel-private */
+@@ -46,13 +47,14 @@
  #define GM_DEFAULT_BASE		0xc0000000ull
  #define GM_DEFAULT_MB		32u
  #define GM_IO_MAX_MB		32u	/* ml_io_map region: 64 MiB in all (sailfish 0208), shared */
@@ -28,7 +36,7 @@ write-combined); the GPU tables get room for 128 pool L3s. The default stays
  #define GT_SIZE			(GT_L3 + 512 * 0x1000ull)
  #define GM_POOL_GRANULES	(GM_MAX / BLUE_GMEM_GRANULE)		/* 16384 */
  #define GM_IMP_GRANULES		(BLUE_GMEM_IMP_SIZE / BLUE_GMEM_GRANULE)	/* 16384 */
-@@ -133,8 +134,8 @@
+@@ -133,8 +135,8 @@
  		why = "bluegpu_pool_base not 2 MiB aligned";
  	} else if (size <= GM_META || size > GM_MAX || (size & (GM_BLK - 1))) {
  		why = "bluegpu_pool_mb not a multiple of 2 between 2 and 1024";
@@ -39,7 +47,7 @@ write-combined); the GPU tables get room for 128 pool L3s. The default stays
  	} else if (base < GM_WIN_LO || base + size > GM_WIN_HI) {
  		why = "outside the free window 0xa4000000..0xe0000000";
  	} else if ((base + size - 1) >> blue_gpu_core_oas()) {
-@@ -169,7 +170,14 @@
+@@ -169,7 +171,14 @@
  		printf("BLUEGPU UAPI: pool: GPU tables not contiguous or above the SMMU's output size; pool off\n");
  		return false;	/* the arena stays allocated (harmless) */
  	}
