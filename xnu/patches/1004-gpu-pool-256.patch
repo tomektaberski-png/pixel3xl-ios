@@ -1,0 +1,57 @@
+Pixel 3 XL: GPU memory pool up to 256 MiB (bluegpu_pool_mb)
+
+The pool held 32 MiB at most because its kernel view came from the 64 MiB
+ml_io_map region. It was full all the time (0 of 32 MiB free), so bluedrm put
+most of Mesa's buffers in the programs' own cacheable memory, and every GPU
+submit cleaned and invalidated each mapped one whole: backboardd spent
+0.5-0.7 s in every 5 s in submits during app open/close animations. A pool
+over 32 MiB is now mapped through ml_io_map_unmappable (kernel_map,
+write-combined); the GPU tables get room for 128 pool L3s. The default stays
+32 MiB; bluegpu_pool_mb=128 asks for more.
+
+--- a/bsd/dev/blueline_gpu_mem.c	2026-12-14 18:06:59.465858210 +0100
++++ b/bsd/dev/blueline_gpu_mem.c	2026-12-14 18:06:59.483062329 +0100
+@@ -46,13 +46,14 @@
+ #define GM_DEFAULT_BASE		0xc0000000ull
+ #define GM_DEFAULT_MB		32u
+ #define GM_IO_MAX_MB		32u	/* ml_io_map region: 64 MiB in all (sailfish 0208), shared */
++#define GM_POOL_MAX_MB		256u	/* 1004: larger pools are mapped in kernel_map (ml_io_map_unmappable) */
+ #define GM_MAX			0x40000000ull	/* L1[2]: 1 GiB */
+ #define GM_BLK			0x200000ull
+ #define GM_META			0ull		/* the whole pool is GPU-mapped (tables are elsewhere) */
+ #define GT_POOL_L2		0x0ull		/* table arena: pool L2 */
+ #define GT_IMP_L2		0x1000ull	/* import L2 */
+-#define GT_POOL_L3		0x4000ull	/* pool L3s: one per 2 MiB, up to GM_IO_MAX_MB */
+-#define GT_L3			(GT_POOL_L3 + (GM_IO_MAX_MB / 2) * 0x1000ull)	/* import L3s: 512 x 4K */
++#define GT_POOL_L3		0x4000ull	/* pool L3s: one per 2 MiB, up to GM_POOL_MAX_MB */
++#define GT_L3			(GT_POOL_L3 + (GM_POOL_MAX_MB / 2) * 0x1000ull)	/* import L3s: 512 x 4K */
+ #define GT_SIZE			(GT_L3 + 512 * 0x1000ull)
+ #define GM_POOL_GRANULES	(GM_MAX / BLUE_GMEM_GRANULE)		/* 16384 */
+ #define GM_IMP_GRANULES		(BLUE_GMEM_IMP_SIZE / BLUE_GMEM_GRANULE)	/* 16384 */
+@@ -133,8 +134,8 @@
+ 		why = "bluegpu_pool_base not 2 MiB aligned";
+ 	} else if (size <= GM_META || size > GM_MAX || (size & (GM_BLK - 1))) {
+ 		why = "bluegpu_pool_mb not a multiple of 2 between 2 and 1024";
+-	} else if (mb > GM_IO_MAX_MB) {
+-		why = "over 32 MiB (the kernel view comes from the 64 MiB ml_io_map region, which panics when full)";
++	} else if (mb > GM_POOL_MAX_MB) {
++		why = "over 256 MiB";
+ 	} else if (base < GM_WIN_LO || base + size > GM_WIN_HI) {
+ 		why = "outside the free window 0xa4000000..0xe0000000";
+ 	} else if ((base + size - 1) >> blue_gpu_core_oas()) {
+@@ -169,7 +170,14 @@
+ 		printf("BLUEGPU UAPI: pool: GPU tables not contiguous or above the SMMU's output size; pool off\n");
+ 		return false;	/* the arena stays allocated (harmless) */
+ 	}
+-	gm.kva = ml_io_map_wcomb((vm_offset_t)base, (vm_size_t)size);
++	/*
++	 * 1004: up to 32 MiB from the ml_io_map region as before; a larger pool's kernel view comes from
++	 * kernel_map (the io_map path for unmappable ranges, still write-combined), outside the 64 MiB
++	 * io region. With 32 MiB the pool was full all the time and Mesa's buffers went to the
++	 * programs' own (cacheable) memory, which every submit cleans and invalidates whole.
++	 */
++	gm.kva = mb > GM_IO_MAX_MB ? ml_io_map_unmappable((vm_offset_t)base, (vm_size_t)size, VM_WIMG_WCOMB) :
++	    ml_io_map_wcomb((vm_offset_t)base, (vm_size_t)size);
+ 	if (!gm.kva) {
+ 		printf("BLUEGPU UAPI: pool %u MiB at %#llx: no kernel mapping\n", mb, (unsigned long long)base);
+ 		return false;
