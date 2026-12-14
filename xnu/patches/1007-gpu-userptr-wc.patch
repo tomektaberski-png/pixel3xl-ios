@@ -1,0 +1,175 @@
+Pixel 3 XL: USERPTR memory write-combined instead of cleaned at every submit
+
+Measured (bluedrm aa5aa6a stats): with the pool full, backboardd's
+CPU-mapped BOs live in bluedrm's own memory, and the kernel cleaned and
+invalidated them whole at each submit that used them: 3,000-7,500 BOs and
+~2 GB per 5 s, which made GEM_SUBMIT take 4.7 ms on average (0.9 s of
+every 5 s on the render path). Such a BO's pages are now switched to
+write-combined while a BO holds them, as the pool is: submits and
+CPU_PREP clean nothing. A per-page count keeps a page write-combined
+until the last BO holding it is freed (bluedrm reuses closed BOs' memory
+while the kernel may still park the old BO); then it is made cacheable
+again and invalidated. Read-only ranges keep the old cleaning.
+
+diff --git iokit/Kernel/arm/BlueGPUUserClient.cpp iokit/Kernel/arm/BlueGPUUserClient.cpp
+index 8a9c059..e42bc49 100644
+--- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
++++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+@@ -62,6 +62,7 @@
+ #include <libkern/c++/OSString.h>
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
++#include <machine/memory_types.h>      /* 1007: VM_WIMG_WCOMB, VM_WIMG_DEFAULT */
+ #include <sys/errno.h>
+ #include <sys/proc.h>
+ #include "SweetSurface.h"
+@@ -72,6 +73,7 @@ extern "C" {
+ extern void CleanPoC_DcacheRegion_Force(vm_offset_t va, size_t length);	/* osfmk/arm/caches_internal.h */
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
++extern void pmap_set_cache_attributes(ppnum_t, unsigned int);  /* osfmk/vm/pmap.h, kernel-private */
+ extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+ extern uint32_t blue_dpu_flip_settle(void);     /* 0157, BlueDPU.cpp */
+ extern void blue_dpu_settle_skipped(void);      /* 0999, BlueDPU.cpp */
+@@ -103,6 +105,7 @@ struct BGBo {
+ 	uint64_t t_clean;
+ 	uint32_t fence, wfence;         /* last use, last GPU write */
+ 	bool gpu_wrote, ro;
++	bool wc;                        /* 1007: userptr pages switched to write-combined (no cleans) */
+ 	char name[33];
+ 	BGBo *next;                     /* zombie list */
+ };
+@@ -145,6 +148,8 @@ static struct {
+ 	uint64_t clean_ns, clean_bytes;  /* 0162: CPU cache maintenance of imports at submit */
+ 	uint32_t n_uclean;               /* 1006: and of userptr BOs (bluedrm's own memory) */
+ 	uint64_t uclean_ns, uclean_bytes;
++	uint32_t n_wc;                   /* 1007: userptrs made write-combined, and the time it took */
++	uint64_t wc_ns;
+ 	uint32_t n_clean;
+ } g;
+ 
+@@ -310,6 +315,57 @@ blue_gpu_surface_wait(SweetSurface *s, uint32_t max_ms)
+ 
+ /* ---- BOs -------------------------------------------------------------------------------- */
+ 
++/*
++ * 1007: bluedrm's own memory (USERPTR, used when the pool is full) was cacheable for the CPU, so every
++ * submit that used a BO the CPU maps cleaned and invalidated all of it: ~2 GB per 5 s in backboardd,
++ * 4.7 ms per GEM_SUBMIT. Its pages are now write-combined for as long as a BO holds them, like the
++ * pool: the CPU's writes reach memory by the submit's DSB and nothing is cleaned. Per physical page
++ * a count of the BOs holding it (bluedrm reuses a closed BO's memory for a new one while the kernel
++ * may still keep the old BO until the GPU is done), so a page goes back to cacheable only with the
++ * last. Writable ranges only. Switching: clean+invalidate, WCOMB (every mapping and the physical
++ * aperture), clean+invalidate again; back: default, invalidate (only clean lines can be there).
++ */
++#define BG_WC_MAX_PN    (1u << 20)      /* 16 GiB of 16K pages */
++static uint8_t *bg_wc_ref;
++
++static bool
++bg_uptr_wc(BGBo *b, bool on)
++{
++	if (on && bg_wc_ref == NULL) {
++		bg_wc_ref = (uint8_t *)IOMallocZero(BG_WC_MAX_PN);
++		if (bg_wc_ref == NULL) {
++			return false;
++		}
++	}
++	for (int pass = on ? 0 : 1; pass < 2; pass++) {         /* on: check every page first */
++		for (uint64_t o = 0; o < b->size; o += PAGE_SIZE) {
++			IOByteCount len = 0;
++			addr64_t pa = b->md->getPhysicalSegment(o, &len, kIOMemoryMapperNone);
++			ppnum_t pn = (ppnum_t)(pa >> PAGE_SHIFT);
++			if (pass == 0) {
++				if (pa == 0 || (pa & PAGE_MASK) || pn >= BG_WC_MAX_PN || bg_wc_ref[pn] == 0xff) {
++					return false;
++				}
++				continue;
++			}
++			if (pa == 0 || pn >= BG_WC_MAX_PN) {
++				continue;
++			}
++			if (on) {
++				if (bg_wc_ref[pn]++ == 0) {
++					flush_dcache64(pa, PAGE_SIZE, TRUE);
++					pmap_set_cache_attributes(pn, VM_WIMG_WCOMB);
++					flush_dcache64(pa, PAGE_SIZE, TRUE);
++				}
++			} else if (bg_wc_ref[pn] != 0 && --bg_wc_ref[pn] == 0) {
++				pmap_set_cache_attributes(pn, VM_WIMG_DEFAULT);
++				flush_dcache64(pa, PAGE_SIZE, TRUE);
++			}
++		}
++	}
++	return true;
++}
++
+ static void
+ bg_bo_free(BGBo *b)
+ {
+@@ -323,6 +379,9 @@ bg_bo_free(BGBo *b)
+ 		(void)blue_gmem_sync();
+ 		blue_gmem_imp_free(b->gva, b->map_len);
+ 		if (b->kind == BG_UPTR && b->md != NULL) {
++			if (b->wc) {
++				(void)bg_uptr_wc(b, false);
++			}
+ 			b->md->complete();
+ 		}
+ 		break;
+@@ -419,7 +478,7 @@ bg_import_cache(BGBo *b, bool inval)
+ 		} else {
+ 			CleanPoC_DcacheRegion_Force((vm_offset_t)b->kva, (size_t)b->size);
+ 		}
+-	} else if (b->kind == BG_UPTR && b->md != NULL) {
++	} else if (b->kind == BG_UPTR && b->md != NULL && !b->wc) {
+ 		for (uint64_t o = 0; o < b->size;) {
+ 			IOByteCount len = 0;
+ 			addr64_t pa = b->md->getPhysicalSegment(o, &len, kIOMemoryMapperNone);
+@@ -814,7 +873,7 @@ again:
+ 			}
+ 		} else if (b->kind == BG_UPTR) {
+ 			/* NOSYNC (bluedrm: memory the CPU never touches after its first submit): cleaned once */
+-			if (!(bos[i].flags & BLUE_GPU_SUBMIT_BO_NOSYNC) || b->t_clean == 0) {
++			if (!b->wc && (!(bos[i].flags & BLUE_GPU_SUBMIT_BO_NOSYNC) || b->t_clean == 0)) {
+ 				uint64_t t0 = mach_absolute_time();
+ 				bg_import_cache(b, true);
+ 				g.uclean_ns += bg_abs_ns(t0);
+@@ -1051,6 +1110,12 @@ bg_userptr(BGCtx *c, struct blue_gpu_userptr *a)
+ 	b->ro = ro;
+ 	b->flags = ro ? BLUE_GPU_BO_GPU_READONLY : 0;
+ 	IOLockLock(g.lock);
++	if (!ro) {
++		uint64_t t0 = mach_absolute_time();
++		b->wc = bg_uptr_wc(b, true);
++		g.wc_ns += bg_abs_ns(t0);
++		g.n_wc += b->wc;
++	}
+ 	IOReturn ret = bg_import_map(b, md, a->size, ro);
+ 	if (ret == kIOReturnSuccess) {
+ 		ret = bg_insert(c, b);
+@@ -1065,6 +1130,11 @@ bg_userptr(BGCtx *c, struct blue_gpu_userptr *a)
+ 	}
+ 	IOLockUnlock(g.lock);
+ 	if (ret != kIOReturnSuccess) {
++		if (b->wc) {
++			IOLockLock(g.lock);
++			(void)bg_uptr_wc(b, false);
++			IOLockUnlock(g.lock);
++		}
+ 		md->complete();
+ 		md->release();
+ 		IOFree(b, sizeof(*b));
+@@ -1107,9 +1177,10 @@ bg_stats(void)
+ 	    g.n_submit, g.n_ib, g.n_wait, g.wait_ns / 1000, g.n_clean, g.clean_bytes >> 20, g.clean_ns / 1000, g.n_ring_full, g.n_busy, g.n_new, g.n_close, g.nconn,
+ 	    g.nbo_live, g.nzombie, (uint64_t)mi.free_granules * BLUE_GMEM_GRANULE >> 20, mi.pool_size >> 20,
+ 	    (uint64_t)mi.low_free * BLUE_GMEM_GRANULE >> 20, g.last_seq, bg_retired(), g.dead ? "; DEAD (hang)" : "");
+-	printf("BLUEGPU UAPI 5s userptr: %u cleans at submits (%llu MiB, %llu us)\n", g.n_uclean, g.uclean_bytes >> 20,
+-	    g.uclean_ns / 1000);
+-	g.n_uclean = 0;
++	printf("BLUEGPU UAPI 5s userptr: %u cleans at submits (%llu MiB, %llu us); %u made write-combined (%llu us)\n",
++	    g.n_uclean, g.uclean_bytes >> 20, g.uclean_ns / 1000, g.n_wc, g.wc_ns / 1000);
++	g.n_uclean = g.n_wc = 0;
++	g.wc_ns = 0;
+ 	g.uclean_ns = g.uclean_bytes = 0;
+ 	if (g.n_timed != 0) {
+ 		/* ticks of 19.2 MHz -> us: x 10 / 192 */
