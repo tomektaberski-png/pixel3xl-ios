@@ -1102,7 +1102,14 @@ blueeagl_init(void)
 	 * e.g. the Astronomy and Pride wallpaper extensions, which abort or draw nothing without a
 	 * device. Only our device is registered: no CoreAnimation or EAGL hooks. Set in the
 	 * extension's Info.plist (XPCService EnvironmentVariables) with DYLD_INSERT_LIBRARIES. */
-	if (!window_server && env_on("BLUEEAGL_METAL_CLIENT")) {
+	/* Apps: ElleKit loads this as a tweak (/var/jb/usr/lib/TweakInject/BlueMetal.dylib, filtered to
+	 * UIKit programs), so every app gets the Metal device too. SpringBoard stays out (its drawing
+	 * is the window server's). /var/mobile/blueeagl.apps.off turns it off. */
+	Dl_info self;
+	int as_tweak = !window_server && dladdr((const void *)blueeagl_init, &self) && self.dli_fname != NULL &&
+	    strstr(self.dli_fname, "/TweakInject/") != NULL && name != NULL && strcmp(name, "SpringBoard") != 0 &&
+	    access("/var/mobile/blueeagl.apps.off", F_OK) != 0;
+	if (!window_server && (env_on("BLUEEAGL_METAL_CLIENT") || as_tweak)) {
 		if (env_on("BLUEEAGL_OFF") || access(KILL_FILE, F_OK) == 0 ||
 		    access("/var/mobile/blueeagl.client.off", F_OK) == 0 || !gpu_present()) {
 			return;
