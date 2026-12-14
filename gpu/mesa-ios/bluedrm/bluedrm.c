@@ -172,15 +172,42 @@ own_enter(struct own o)
 
 /* Own BOs freedreno never maps are GPU-only: their submits carry BLUE_GPU_SUBMIT_BO_NOSYNC, and the
  * kernel cleans them once (the first submit) instead of at every submit (48 MiB a frame before). */
+static uint32_t own_sync_bos;		/* 5 s stats: own BOs the kernel cleans whole at a submit (mapped ones) */
+static uint64_t own_sync_bytes;
+
 static int
 own_unmapped(uint32_t handle)
 {
 	int r = 0, i;
 	pthread_mutex_lock(&own_lock);
-	if ((i = own_index(handle)) >= 0)
+	if ((i = own_index(handle)) >= 0) {
 		r = !own[i].mapped;
+		if (!r) {
+			own_sync_bos++;
+			own_sync_bytes += own[i].size;
+		}
+	}
 	pthread_mutex_unlock(&own_lock);
 	return r;
+}
+
+/*
+ * BLUEDRM_OWN_MIN=BYTES: a BO of at least that size is made in our own memory straight away, without
+ * asking the pool. With the pool full all the time, what landed in it was whatever came first (the
+ * large intermediates CoreAnimation makes at start), and later buffers the CPU writes every frame
+ * (command streams, uniforms) went to our memory, which the kernel then cleans whole at every submit
+ * that uses them. Large BOs are mostly images the CPU never maps (cleaned once, NOSYNC); keeping them
+ * out leaves the pool (write-combined: no cleaning) for the small ones. 0: off.
+ */
+static uint64_t
+own_min(void)
+{
+	static int64_t v = -1;
+	if (v < 0) {
+		const char *e = getenv("BLUEDRM_OWN_MIN");
+		v = e != NULL ? (int64_t)strtoull(e, NULL, 0) : 0;
+	}
+	return (uint64_t)v;
 }
 
 static void *
@@ -357,6 +384,13 @@ call_account(unsigned selector, uint64_t t0)
 				    call_stats[i].n, (unsigned long long)(call_stats[i].ns / 1000),
 				    (unsigned long long)(call_stats[i].max_ns / 1000));
 		}
+		pthread_mutex_lock(&own_lock);
+		if (used < sizeof(sum) - 80)
+			used += (size_t)snprintf(sum + used, sizeof(sum) - used, " own: %u live, %u mapped cleaned at submits (%llu MiB)",
+			    owns, own_sync_bos, (unsigned long long)(own_sync_bytes >> 20));
+		own_sync_bos = 0;
+		own_sync_bytes = 0;
+		pthread_mutex_unlock(&own_lock);
 		memset(call_stats, 0, sizeof(call_stats));
 		call_stats_t0 = now;
 	}
@@ -466,7 +500,9 @@ drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 		return 0;       /* ours: bluedrm_map knows it by handle */
 	}
 	if (index == DRM_MSM_GEM_NEW && size >= sizeof(struct drm_msm_gem_new)) {
-		int error = call((unsigned)(DRM_COMMAND_BASE + index), data, size);
+		uint64_t big = own_min();
+		int error = big != 0 && ((struct drm_msm_gem_new *)data)->size >= big && getenv("BLUEDRM_NO_OWN") == NULL ?
+		    ENOMEM : call((unsigned)(DRM_COMMAND_BASE + index), data, size);
 		if (error == ENOMEM && getenv("BLUEDRM_NO_OWN") == NULL)
 			error = own_new(data);
 		return -error;
