@@ -348,12 +348,39 @@ timeline_record(uint64_t began, uint32_t us)
 	}
 }
 
+/*
+ * Every render_update with what it answered (/var/mobile/blueeagl.ru present, GL and Metal modes): "ru: "
+ * then began_us:us:flags-before>flags-after:answer, 24 to a line. For why Core Animation asks for frames.
+ */
+static int ru_log = -1;
+static char ru_line[1024];
+static int ru_len, ru_count;
+
+static void
+ru_record(uint64_t began, uint32_t us, unsigned before, unsigned after, uintptr_t r)
+{
+	if (ru_len == 0)
+		ru_len = snprintf(ru_line, sizeof(ru_line), "ru:");
+	ru_len += snprintf(ru_line + ru_len, sizeof(ru_line) - (size_t)ru_len, " %llu:%u:%x>%x:%lx",
+	    (unsigned long long)began, us, before, after, (unsigned long)r);
+	if (++ru_count == 24 || ru_len > (int)sizeof(ru_line) - 64) {
+		say("%s\n", ru_line);
+		ru_len = ru_count = 0;
+	}
+}
+
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
-	uint64_t began = metal_timeline ? now_us() : 0;
+	if (ru_log < 0)
+		ru_log = access("/var/mobile/blueeagl.ru", F_OK) == 0;
+	uint64_t began = metal_timeline || ru_log ? now_us() : 0;
+	unsigned before = flags ? *flags : 0;
 
 	uintptr_t r = orig_render_update(server, update, flags);
+
+	if (ru_log)
+		ru_record(began, (uint32_t)(now_us() - began), before, flags ? *flags : 0, r);
 
 	if (metal_timeline) {
 		uint32_t us = (uint32_t)(now_us() - began);
