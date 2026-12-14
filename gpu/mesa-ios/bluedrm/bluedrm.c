@@ -105,26 +105,80 @@ static int debug = -1;
  * it at every submit that uses it). freedreno sees an ordinary handle; it maps it here, not by
  * the kernel (clientMemoryForType has no userptr). Closed ones are kept for reuse by size, not
  * unmapped: the kernel keeps the pages wired until the GPU is done with them. */
-#define OWN_MAX 2048
-static struct own { uint32_t handle; uint64_t size; void *address; int mapped; } own[OWN_MAX];
-static struct own spare[OWN_MAX];
-static unsigned owns, spares, own_made, own_reused;
+/*
+ * 2026-12-14: the tables grow. They were fixed at 2048 BOs (OWN_MAX): the wallpaper gallery (dozens
+ * of lock-screen previews, each with its text and clock layers) keeps more than that alive at once in
+ * backboardd. BO 2049 was made by the kernel but not entered, so mapping it found nothing, freedreno's
+ * bo_allocate failed and bluegl crashed on the NULL (signal 11 in backboardd, then blueeagl's crash
+ * counter left the screen to the software renderer). A handle is found through own_slot[handle]
+ * (index + 1) instead of a walk over every BO, which also matters at every submit (own_unmapped).
+ */
+struct own { uint32_t handle; uint64_t size; void *address; int mapped; };
+static struct own *own, *spare;
+static unsigned owns, own_cap, spares, spare_cap, own_made, own_reused;
+static uint32_t *own_slot;		/* handle -> index in own[] + 1, 0: not ours */
+static uint32_t own_slots;
 static pthread_mutex_t own_lock = PTHREAD_MUTEX_INITIALIZER;
 static int call(unsigned selector, void *data, size_t size);
+
+/* (own_lock held) grow *array to hold one more than *count; 0 when memory ran out */
+static int
+own_room(struct own **array, unsigned *cap, unsigned count)
+{
+	if (count < *cap)
+		return 1;
+	unsigned cap2 = *cap ? *cap * 2 : 1024;
+	struct own *a = realloc(*array, cap2 * sizeof(**array));
+	if (a == NULL)
+		return 0;
+	*array = a;
+	*cap = cap2;
+	return 1;
+}
+
+/* (own_lock held) the index of HANDLE in own[], or -1 */
+static int
+own_index(uint32_t handle)
+{
+	if (handle < own_slots && own_slot[handle] != 0) {
+		unsigned i = own_slot[handle] - 1;
+		if (i < owns && own[i].handle == handle)
+			return (int)i;
+	}
+	return -1;
+}
+
+/* (own_lock held) enter a BO; 0 when memory ran out */
+static int
+own_enter(struct own o)
+{
+	if (o.handle >= own_slots) {
+		uint32_t slots2 = own_slots ? own_slots : 4096;
+		while (slots2 <= o.handle)
+			slots2 *= 2;
+		uint32_t *s = realloc(own_slot, slots2 * sizeof(*s));
+		if (s == NULL)
+			return 0;
+		memset(s + own_slots, 0, (slots2 - own_slots) * sizeof(*s));
+		own_slot = s;
+		own_slots = slots2;
+	}
+	if (!own_room(&own, &own_cap, owns))
+		return 0;
+	own[owns] = o;
+	own_slot[o.handle] = ++owns;
+	return 1;
+}
 
 /* Own BOs freedreno never maps are GPU-only: their submits carry BLUE_GPU_SUBMIT_BO_NOSYNC, and the
  * kernel cleans them once (the first submit) instead of at every submit (48 MiB a frame before). */
 static int
 own_unmapped(uint32_t handle)
 {
-	int r = 0;
+	int r = 0, i;
 	pthread_mutex_lock(&own_lock);
-	for (unsigned i = 0; i < owns; i++) {
-		if (own[i].handle == handle) {
-			r = !own[i].mapped;
-			break;
-		}
-	}
+	if ((i = own_index(handle)) >= 0)
+		r = !own[i].mapped;
 	pthread_mutex_unlock(&own_lock);
 	return r;
 }
@@ -133,13 +187,11 @@ static void *
 own_find_map(uint32_t handle, int map)
 {
 	void *address = NULL;
+	int i;
 	pthread_mutex_lock(&own_lock);
-	for (unsigned i = 0; i < owns; i++) {
-		if (own[i].handle == handle) {
-			address = own[i].address;
-			own[i].mapped |= map;
-			break;
-		}
+	if ((i = own_index(handle)) >= 0) {
+		address = own[i].address;
+		own[i].mapped |= map;
 	}
 	pthread_mutex_unlock(&own_lock);
 	return address;
@@ -156,7 +208,7 @@ own_new(struct drm_msm_gem_new *r)
 {
 	uint64_t size = (r->size + 0x3fff) & ~(uint64_t)0x3fff;
 	void *address = NULL;
-	int error;
+	int error, entered;
 
 	pthread_mutex_lock(&own_lock);
 	for (unsigned i = 0; i < spares; i++) {
@@ -182,11 +234,17 @@ own_new(struct drm_msm_gem_new *r)
 		return error;
 	}
 	pthread_mutex_lock(&own_lock);
-	if (owns < OWN_MAX)
-		own[owns++] = (struct own){ u.handle, size, address, 0 };
+	entered = own_enter((struct own){ u.handle, size, address, 0 });
 	pthread_mutex_unlock(&own_lock);
+	if (!entered) {
+		/* not trackable: give the BO back rather than hand out one nobody can map */
+		struct drm_gem_close c = { .handle = u.handle };
+		call(BLUE_GPU_SEL_GEM_CLOSE, &c, sizeof(c));
+		fprintf(stderr, "bluedrm: no memory to track BO %u (%u live)\n", u.handle, owns);
+		return ENOMEM;
+	}
 	r->handle = u.handle;
-	if (own_made + own_reused <= 8 || ((own_made + own_reused) & 63) == 0)
+	if (own_made + own_reused <= 8 || ((own_made + own_reused) & 1023) == 0)
 		fprintf(stderr, "bluedrm: pool full: BO of %llu KiB in our own memory (handle %u; %u made, %u reused, %u live)\n",
 		        (unsigned long long)(size >> 10), u.handle, own_made, own_reused, owns);
 	return 0;
@@ -195,14 +253,17 @@ own_new(struct drm_msm_gem_new *r)
 static void
 own_closed(uint32_t handle)
 {
+	int i;
 	pthread_mutex_lock(&own_lock);
-	for (unsigned i = 0; i < owns; i++) {
-		if (own[i].handle == handle) {
-			if (spares < OWN_MAX)
-				spare[spares++] = own[i];
-			own[i] = own[--owns];
-			break;
-		}
+	if ((i = own_index(handle)) >= 0) {
+		/* kept for reuse (the kernel keeps the pages wired until the GPU is done with them);
+		 * with no room to keep it the mapping is left as it is, as before */
+		if (own_room(&spare, &spare_cap, spares))
+			spare[spares++] = own[i];
+		own_slot[handle] = 0;
+		own[i] = own[--owns];
+		if ((unsigned)i < owns)
+			own_slot[own[i].handle] = (uint32_t)i + 1;
 	}
 	pthread_mutex_unlock(&own_lock);
 }
