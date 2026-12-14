@@ -145,6 +145,27 @@ def bluerun_job(root):
     rewrite(os.path.join(root, 'System/Library/xpc/launchd.plist'), change)
 
 
+# Wallpaper extensions that draw with Metal in their own process (Astronomy, Pride, the watch-face
+# "Extragalactic" one): without a Metal device the first aborts at launch over and over and the
+# others draw black. launchd starts app extensions from its cache's copy of their Info.plist
+# (AppExtensions/<path>/_infoPlist), read at boot, so the environment goes there: blueeagl.dylib
+# in its Metal client mode, which only registers our GPU as the Metal device (2026-12-14).
+METAL_CLIENTS = ('/System/Library/CoreServices/AegirProxyApp.app/PlugIns/AegirPoster.appex',
+                 '/System/Library/PrivateFrameworks/PridePoster.framework/PlugIns/PridePosterExtension.appex',
+                 '/System/Library/PrivateFrameworks/WatchFacesWallpaperSupport.framework/PlugIns/'
+                 'ExtragalacticPoster.appex')
+METAL_CLIENT_ENV = {'DYLD_INSERT_LIBRARIES': '/usr/lib/blueeagl.dylib', 'BLUEEAGL_METAL_CLIENT': '1'}
+
+
+def metal_clients(root):
+    def change(plist):
+        for path in METAL_CLIENTS:
+            info = plist['AppExtensions'][path]['_infoPlist']
+            info.setdefault('XPCService', {})['EnvironmentVariables'] = dict(METAL_CLIENT_ENV)
+        print('launchd.plist: Metal client environment for', len(METAL_CLIENTS), 'wallpaper extensions')
+    rewrite(os.path.join(root, 'System/Library/xpc/launchd.plist'), change)
+
+
 def containers(root):
     for sub, owner in (('Bundle', 33), ('Data/System', 0), ('Shared/SystemGroup', 0), ('Temp', 0)):
         d = os.path.join(root, 'private/var/containers', sub)
@@ -233,11 +254,13 @@ def main():
         return
     if only == 'launchd':
         launchd_jobs(root)
+        metal_clients(root)
         return
     if only == 'audio':
         audio_media(root)
         return
     launchd_jobs(root)
+    metal_clients(root)
     bluerun_job(root)
     containers(root)
     activation(root)
