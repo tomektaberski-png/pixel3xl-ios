@@ -1,0 +1,126 @@
+Pixel 3 XL: clean only the modified pages of USERPTR BOs at submit (behind a sysctl)
+
+With the pool full, bluedrm's own memory holds BOs the CPU maps, and every
+submit cleaned and invalidated each of them whole: ~10 GB per 5 s, ~0.9 s
+of CPU (1006's counter). Most are never written by the CPU after the first
+time. With kern.bluegpu_uptr_dirty=1 a submit cleans only the pages whose
+VM modified bit is set, clearing it first (the mappings go read-only, so
+the next write sets it again). Off at boot: an earlier version of 1007
+(write-combined pages via pmap_set_cache_attributes) panicked.
+
+diff --git bsd/dev/blueline_gpu_mem.c bsd/dev/blueline_gpu_mem.c
+index f349fae..d6b3adc 100644
+--- a/bsd/dev/blueline_gpu_mem.c
++++ b/bsd/dev/blueline_gpu_mem.c
+@@ -35,6 +35,12 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include "blueline_gpu_core.h"
++#include <sys/sysctl.h>
++/* 1007: clean only the USERPTR pages the CPU wrote (BlueGPUUserClient.cpp). Off at boot; sysctl
++ * kern.bluegpu_uptr_dirty=1 turns it on at run time. */
++int bluegpu_uptr_dirty = 0;
++SYSCTL_INT(_kern, OID_AUTO, bluegpu_uptr_dirty, CTLFLAG_RW | CTLFLAG_LOCKED, &bluegpu_uptr_dirty, 0,
++    "1007: at a submit, clean only the USERPTR pages modified since their last clean");
+ 
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);	/* osfmk/arm64/machine_routines.c */
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);	/* 1004: kernel_map, no io_submap limit */
+diff --git iokit/Kernel/arm/BlueGPUUserClient.cpp iokit/Kernel/arm/BlueGPUUserClient.cpp
+index 8a9c059..e392c8a 100644
+--- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
++++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+@@ -72,6 +72,9 @@ extern "C" {
+ extern void CleanPoC_DcacheRegion_Force(vm_offset_t va, size_t length);	/* osfmk/arm/caches_internal.h */
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
++extern unsigned int pmap_get_refmod(ppnum_t pn);                /* osfmk/vm/pmap.h */
++extern void pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, unsigned int options, void *arg);
++extern int bluegpu_uptr_dirty;                                  /* 1007: blueline_gpu_mem.c, sysctl */
+ extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+ extern uint32_t blue_dpu_flip_settle(void);     /* 0157, BlueDPU.cpp */
+ extern void blue_dpu_settle_skipped(void);      /* 0999, BlueDPU.cpp */
+@@ -145,6 +148,7 @@ static struct {
+ 	uint64_t clean_ns, clean_bytes;  /* 0162: CPU cache maintenance of imports at submit */
+ 	uint32_t n_uclean;               /* 1006: and of userptr BOs (bluedrm's own memory) */
+ 	uint64_t uclean_ns, uclean_bytes;
++	uint32_t n_udirty;               /* 1007: of those, by modified pages only */
+ 	uint32_t n_clean;
+ } g;
+ 
+@@ -310,6 +314,46 @@ blue_gpu_surface_wait(SweetSurface *s, uint32_t max_ms)
+ 
+ /* ---- BOs -------------------------------------------------------------------------------- */
+ 
++/*
++ * 1007: with the pool full, bluedrm's own memory (USERPTR) holds BOs the CPU maps, and each submit
++ * cleaned and invalidated every one it used, whole: ~10 GB per 5 s (13,000 BOs), ~0.9 s of CPU,
++ * though most of them (images, buffers the GPU fills) the CPU never writes after the first time.
++ * Now only pages the CPU modified since their last clean: the VM's modified bit (on arm64 kept by
++ * write faults). Order: clear the bit (the mappings go read-only, so a later write faults and sets
++ * it again), then clean that page; a write racing with the clean is caught by the next submit.
++ * Pages whose bit cannot be cleared (it stays set) are simply cleaned every time, as before.
++ * Returns the bytes cleaned.
++ */
++#define BG_PMAP_OPTIONS_FF_WIRED        0x10000         /* osfmk/vm/pmap.h: write-protect wired PTEs too */
++#define BG_VM_MEM_MODIFIED              0x01
++
++static uint64_t
++bg_uptr_clean_dirty(BGBo *b)
++{
++	uint64_t cleaned = 0;
++	for (uint64_t o = 0; o < b->size;) {
++		IOByteCount len = 0;
++		addr64_t pa = b->md->getPhysicalSegment(o, &len, kIOMemoryMapperNone);
++		if (pa == 0 || len == 0) {
++			break;
++		}
++		len = MIN(len, (IOByteCount)(b->size - o));
++		for (IOByteCount p = 0; p < len;) {
++			addr64_t at = pa + p;
++			IOByteCount n = MIN((IOByteCount)(PAGE_SIZE - (at & PAGE_MASK)), len - p);
++			ppnum_t pn = (ppnum_t)(at >> PAGE_SHIFT);
++			if (pmap_get_refmod(pn) & BG_VM_MEM_MODIFIED) {
++				pmap_clear_refmod_options(pn, BG_VM_MEM_MODIFIED, BG_PMAP_OPTIONS_FF_WIRED, NULL);
++				flush_dcache64(at, (unsigned)n, TRUE);
++				cleaned += n;
++			}
++			p += n;
++		}
++		o += len;
++	}
++	return cleaned;
++}
++
+ static void
+ bg_bo_free(BGBo *b)
+ {
+@@ -816,9 +860,14 @@ again:
+ 			/* NOSYNC (bluedrm: memory the CPU never touches after its first submit): cleaned once */
+ 			if (!(bos[i].flags & BLUE_GPU_SUBMIT_BO_NOSYNC) || b->t_clean == 0) {
+ 				uint64_t t0 = mach_absolute_time();
+-				bg_import_cache(b, true);
++				if (bluegpu_uptr_dirty && b->t_clean != 0 && b->md != NULL) {
++					g.uclean_bytes += bg_uptr_clean_dirty(b);
++					g.n_udirty++;
++				} else {
++					bg_import_cache(b, true);
++					g.uclean_bytes += b->size;
++				}
+ 				g.uclean_ns += bg_abs_ns(t0);
+-				g.uclean_bytes += b->size;
+ 				g.n_uclean++;
+ 				b->t_clean = mach_absolute_time();
+ 			}
+@@ -1107,9 +1156,9 @@ bg_stats(void)
+ 	    g.n_submit, g.n_ib, g.n_wait, g.wait_ns / 1000, g.n_clean, g.clean_bytes >> 20, g.clean_ns / 1000, g.n_ring_full, g.n_busy, g.n_new, g.n_close, g.nconn,
+ 	    g.nbo_live, g.nzombie, (uint64_t)mi.free_granules * BLUE_GMEM_GRANULE >> 20, mi.pool_size >> 20,
+ 	    (uint64_t)mi.low_free * BLUE_GMEM_GRANULE >> 20, g.last_seq, bg_retired(), g.dead ? "; DEAD (hang)" : "");
+-	printf("BLUEGPU UAPI 5s userptr: %u cleans at submits (%llu MiB, %llu us)\n", g.n_uclean, g.uclean_bytes >> 20,
+-	    g.uclean_ns / 1000);
+-	g.n_uclean = 0;
++	printf("BLUEGPU UAPI 5s userptr: %u cleans at submits (%llu MiB, %llu us), %u by modified pages\n", g.n_uclean,
++	    g.uclean_bytes >> 20, g.uclean_ns / 1000, g.n_udirty);
++	g.n_uclean = g.n_udirty = 0;
+ 	g.uclean_ns = g.uclean_bytes = 0;
+ 	if (g.n_timed != 0) {
+ 		/* ticks of 19.2 MHz -> us: x 10 / 192 */
