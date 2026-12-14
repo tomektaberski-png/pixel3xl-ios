@@ -786,6 +786,25 @@ fence_retired(uint32_t fence, uint32_t queue, uint32_t *not_before)
 	/* a fence at or after one this pass already found pending is pending too */
 	if (*not_before != 0 && (int32_t)(fence - *not_before) >= 0)
 		return false;
+	/*
+	 * 2026-12-14: metal2vulkan's submit thread polls its fences (vkGetFenceStatus: a syncobj wait
+	 * with timeout 0) in a loop, and each poll asked the kernel about every pending point: 14000-
+	 * 18000 WAIT_FENCE calls a second in backboardd, 0.6-0.7 s of its time per second, all for
+	 * fences that had not retired yet. A pending fence is asked about at most once a millisecond;
+	 * in between it stays pending until a kernel answer (the retire thread's interrupt-woken wait,
+	 * a blocking waiter's, or the next poll after 1 ms) says otherwise. Blocking waits are as before.
+	 */
+	{
+		static uint64_t last_ask;
+		uint64_t now = (uint64_t)now_ns();
+		uint64_t last = __atomic_load_n(&last_ask, __ATOMIC_RELAXED);
+		if (now - last < 1000000ull) {
+			if (*not_before == 0 || (int32_t)(fence - *not_before) < 0)
+				*not_before = fence;
+			return false;
+		}
+		__atomic_store_n(&last_ask, now, __ATOMIC_RELAXED);
+	}
 	if (fence_done(fence, queue, 0)) {
 		note_retired(fence);
 		return true;
