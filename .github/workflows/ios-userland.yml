@@ -54,7 +54,13 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew install bison flex glslang
+          # Intel runners have no Homebrew bottles any more: an install builds from source (cmake: 22 min).
+          # Only what the image lacks; bash and bison/flex need brew's newer ones, so they are checked by path.
+          need=; for f in bison flex glslang; do
+            case $f in bash|bison|flex) [ -d "$(brew --prefix)/opt/$f" ] || need="$need $f" ;;
+            *) command -v "$f" >/dev/null || command -v "${f%%-*}" >/dev/null || need="$need $f" ;; esac
+          done
+          echo "brew install:${need:- nothing}"; [ -z "$need" ] || brew install $need
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
 

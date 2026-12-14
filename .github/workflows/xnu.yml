@@ -109,7 +109,13 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          # Intel runners have no Homebrew bottles any more: an install builds from source (cmake: 22 min).
+          # Only what the image lacks; bash and bison/flex need brew's newer ones, so they are checked by path.
+          need=; for f in jq gum bash cmake ninja; do
+            case $f in bash|bison|flex) [ -d "$(brew --prefix)/opt/$f" ] || need="$need $f" ;;
+            *) command -v "$f" >/dev/null || command -v "${f%%-*}" >/dev/null || need="$need $f" ;; esac
+          done
+          echo "brew install:${need:- nothing}"; [ -z "$need" ] || brew install $need
           # build.sh only checks that xcodes exists (Xcode is preinstalled)
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
