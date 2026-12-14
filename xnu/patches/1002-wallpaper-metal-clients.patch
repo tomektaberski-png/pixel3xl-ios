@@ -1,0 +1,22 @@
+Pixel 3 XL: the Metal wallpaper extensions get blueeagl's Metal client.
+
+The Astronomy (AegirPoster), Pride (PridePosterExtension) and watch-face
+(ExtragalacticPoster) wallpapers draw with Metal in their own process: without
+a device the first aborts at every launch (and PosterBoard, which launched it,
+aborts on the dead process: NSInvalidArgumentException, nil object) and the
+others draw black. blueapps=1's sweetenv now also gives these three
+DYLD_INSERT_LIBRARIES=/usr/lib/blueeagl.dylib with BLUEEAGL_METAL_CLIENT=1:
+blueeagl then only registers our GPU as their Metal device. (launchd does not
+pass an XPCService environment from the extension's Info.plist, cached or on
+disk, so the kernel's exec hook is the way in, as for backboardd.)
+/var/mobile/blueeagl.client.off turns the client off without a new kernel.
+
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -208,3 +208,4 @@
+ 	{ "blueapps", "sweetenv", 0, "backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/blueeagl.dylib;"
+-	  "installd|com.apple.MobileInstallationHelperService|SpringBoard:DYLD_INSERT_LIBRARIES=/usr/lib/bluemis.dylib" },
++	  "installd|com.apple.MobileInstallationHelperService|SpringBoard:DYLD_INSERT_LIBRARIES=/usr/lib/bluemis.dylib;"
++	  "AegirPoster|PridePosterExtension|ExtragalacticPoster:DYLD_INSERT_LIBRARIES=/usr/lib/blueeagl.dylib,BLUEEAGL_METAL_CLIENT=1" },
+ 	{ "blueapps", "bluetweaks", 1, NULL },		/* 0998: ElleKit's tweak loader in SpringBoard and apps */
