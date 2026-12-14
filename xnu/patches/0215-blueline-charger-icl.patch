@@ -1,0 +1,131 @@
+0215: charger input current (bluechg)
+
+With no charger driver the PMI8998 stayed in USB 2.0 mode at 500 mA, less than
+the phone draws with the screen on. BlueBattery now sets the input limit from
+APSD and the Type-C Rp (as Linux smblib_set_icl_current), high-current mode,
+ICL override and AICL, and raises the fast-charge current to 2 A.
+bluechg=0 turns it off; bluechg_icl_max, bluechg_fcc.
+
+diff --git a/iokit/Kernel/arm/BlueBattery.cpp b/iokit/Kernel/arm/BlueBattery.cpp
+--- a/iokit/Kernel/arm/BlueBattery.cpp
++++ b/iokit/Kernel/arm/BlueBattery.cpp
+@@ -513,10 +513,119 @@
+ 	thread_call_enter_delayed(refreshCall, deadline);
+ }
+ 
++/*
++ * 0215: the charger's input current. iOS has no charger driver here, so the PMI8998 kept what ABL
++ * left: USB 2.0 mode, 500 mA, whatever the source. The phone draws more than that with the screen
++ * on, so it ran down even when plugged in. As Linux's smblib_set_icl_current (msm-4.9 smb-lib.c;
++ * register names from qcom_smbx.c, SCHG base 0x1000): once APSD is done, the source's type and the
++ * Type-C Rp it advertises give the limit (Rp 3.0 A: 3000 mA; Rp 1.5 A, CDP, DCP, OCP, float:
++ * 1500 mA; SDP: 500, left to the hardware). Above 500 mA: USBIN_CURRENT_LIMIT_CFG in 25 mA
++ * steps, high-current mode (USBIN_ICL_OPTIONS bit 0), ICL override (CMD_APSD bit 1) and override
++ * kept after APSD (USBIN_LOAD_CFG bit 4); AICL stays on (USBIN_AICL_OPTIONS_CFG bit 2), so a
++ * source that sags gets less. The fast-charge current goes up to bluechg_fcc (2000 mA) if ABL
++ * left less. Checked at every battery refresh; logged when the result changes.
++ * bluechg=0: none of this. bluechg_icl_max=N (mA, 500..3000), bluechg_fcc=N (mA, 500..3000).
++ */
++#define SCHG_FAST_CHARGE_CURRENT_CFG	0x1061u
++#define SCHG_APSD_STATUS		0x1307u	/* bit 0: APSD done */
++#define SCHG_APSD_RESULT		0x1308u	/* 0 SDP 1 OCP 2 CDP 3 DCP 4 float 5 QC2 6 QC3 */
++#define SCHG_TYPE_C_STATUS_1		0x130bu	/* 7 Rp default, 6 Rp 1.5 A, 5 Rp 3.0 A */
++#define SCHG_USBIN_INT_RT_STS		0x1310u	/* bit 4: plugged in */
++#define SCHG_CMD_APSD			0x1341u	/* bit 1: ICL override */
++#define SCHG_USBIN_LOAD_CFG		0x1365u	/* bit 4: ICL override after APSD */
++#define SCHG_USBIN_ICL_OPTIONS		0x1366u	/* bit 0: high-current mode, bit 1: USB51 (500) */
++#define SCHG_USBIN_CURRENT_LIMIT_CFG	0x1370u	/* 25 mA steps */
++#define SCHG_USBIN_AICL_OPTIONS_CFG	0x1380u	/* bit 2: AICL */
++#define SCHG_ICL_STATUS			0x1607u	/* the limit in force, 25 mA steps */
++#define PMI_SID				2
++
++static int chgMode = -1, chgIclMax = 3000, chgFcc = 2000;
++static unsigned chgLastIcl;
++
++static int
++pmiSet(uint16_t addr, uint8_t mask, uint8_t val)
++{
++	uint8_t v = 0;
++	int e = blueline_spmi_read_sid(PMI_SID, addr, &v, 1);
++	if (e == 0 && (v & mask) != (val & mask)) {
++		e = blueline_spmi_write_sid(PMI_SID, addr, (uint8_t)((v & ~mask) | (val & mask)));
++	}
++	return e;
++}
++
++static void
++chargerTune(void)
++{
++	uint8_t rt = 0, apsd = 0, res = 0, tc = 0, fcc = 0, icl = 0;
++
++	if (chgMode < 0) {
++		chgMode = 1;
++		(void)PE_parse_boot_argn("bluechg", &chgMode, sizeof(chgMode));
++		(void)PE_parse_boot_argn("bluechg_icl_max", &chgIclMax, sizeof(chgIclMax));
++		(void)PE_parse_boot_argn("bluechg_fcc", &chgFcc, sizeof(chgFcc));
++		chgIclMax = chgIclMax < 500 ? 500 : chgIclMax > 3000 ? 3000 : chgIclMax;
++		chgFcc = chgFcc < 500 ? 500 : chgFcc > 3000 ? 3000 : chgFcc;
++	}
++	if (chgMode == 0) {
++		return;
++	}
++	if (blueline_spmi_read_sid(PMI_SID, SCHG_USBIN_INT_RT_STS, &rt, 1) != 0) {
++		return;
++	}
++	if (!(rt & 0x10u)) {
++		if (chgLastIcl != 0) {
++			IOLog("BLUELINE CHARGER: unplugged\n");
++		}
++		chgLastIcl = 0;
++		return;
++	}
++	if (blueline_spmi_read_sid(PMI_SID, SCHG_APSD_STATUS, &apsd, 1) != 0 || !(apsd & 1u) ||
++	    blueline_spmi_read_sid(PMI_SID, SCHG_APSD_RESULT, &res, 1) != 0 ||
++	    blueline_spmi_read_sid(PMI_SID, SCHG_TYPE_C_STATUS_1, &tc, 1) != 0) {
++		return;	/* APSD not done yet: next refresh */
++	}
++	unsigned want = 500;
++	const char *why = "SDP";
++	if (res & 0x1eu) {		/* OCP, CDP, DCP, float */
++		want = 1500;
++		why = (res & 0x04u) ? "CDP" : (res & 0x08u) ? "DCP" : (res & 0x10u) ? "float" : "OCP";
++	}
++	if ((tc & 0x20u) && want < 3000) {
++		want = 3000;
++		why = "Type-C Rp 3.0 A";
++	} else if ((tc & 0x40u) && want < 1500) {
++		want = 1500;
++		why = "Type-C Rp 1.5 A";
++	}
++	if (want > (unsigned)chgIclMax) {
++		want = (unsigned)chgIclMax;
++	}
++	int e = 0;
++	if (want > 500) {
++		e |= pmiSet(SCHG_USBIN_AICL_OPTIONS_CFG, 0x04u, 0x04u);
++		e |= blueline_spmi_write_sid(PMI_SID, SCHG_USBIN_CURRENT_LIMIT_CFG, (uint8_t)(want / 25u));
++		e |= pmiSet(SCHG_USBIN_LOAD_CFG, 0x10u, 0x10u);
++		e |= pmiSet(SCHG_USBIN_ICL_OPTIONS, 0x01u, 0x01u);
++		e |= pmiSet(SCHG_CMD_APSD, 0x02u, 0x02u);
++	}
++	if (blueline_spmi_read_sid(PMI_SID, SCHG_FAST_CHARGE_CURRENT_CFG, &fcc, 1) == 0 &&
++	    fcc * 25u < (unsigned)chgFcc) {
++		e |= blueline_spmi_write_sid(PMI_SID, SCHG_FAST_CHARGE_CURRENT_CFG, (uint8_t)(chgFcc / 25));
++		IOLog("BLUELINE CHARGER: fast-charge current %u -> %d mA\n", fcc * 25u, chgFcc);
++	}
++	if (want != chgLastIcl || e != 0) {
++		(void)blueline_spmi_read_sid(PMI_SID, SCHG_ICL_STATUS, &icl, 1);
++		IOLog("BLUELINE CHARGER: %s (APSD %#x, Type-C %#x): input limit %u mA, in force %u mA%s\n",
++		    why, res, tc, want, icl * 25u, e ? " (a register write failed)" : "");
++		chgLastIcl = want;
++	}
++}
++
+ void
+ BlueBattery::refreshCallout(thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+ 	BlueBattery *self = (BlueBattery *)p0;
++	chargerTune();
+ 	self->refresh();
+ 	self->armRefresh();
+ }
