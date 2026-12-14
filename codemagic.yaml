@@ -88,7 +88,9 @@ workflows:
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
           export DEVELOPER_DIR="$(xcode-select -p)"	# the build scripts default to the author's Xcode 15.4 path
           xcrun --sdk iphoneos --show-sdk-path; bison --version | head -1
-          VK=1 PYTHON="$(command -v python3)" gpu/mesa-ios/build-mesa-ios.sh
+          VK=1 PYTHON="$(command -v python3)" gpu/mesa-ios/build-mesa-ios.sh || {
+            for f in $(find gpu/mesa-ios -maxdepth 3 -name 'meson-setup-*.log' -o -maxdepth 3 -name 'meson-log.txt'); do echo "== $f"; tail -60 "$f"; done
+            exit 1; }
           cd gpu/mesa-ios/out
           for f in bluegl.dylib bluevk.dylib; do codesign -d -v "$f" 2>&1 | grep -q 'Signature=adhoc' || { echo "NOT SIGNED: $f"; exit 1; }; done
           shasum -a 256 bluegl.dylib bluevk.dylib > SHA256SUMS
