@@ -10,19 +10,40 @@ CPU_PREP clean nothing. A per-page count keeps a page write-combined
 until the last BO holding it is freed (bluedrm reuses closed BOs' memory
 while the kernel may still park the old BO); then it is made cacheable
 again and invalidated. Read-only ranges keep the old cleaning.
+
+Off at boot (kern.bluegpu_uptr_wc=0): the first build doing it unconditionally did not boot.
+
+diff --git bsd/dev/blueline_gpu_mem.c bsd/dev/blueline_gpu_mem.c
+index f349fae..112e70e 100644
+--- a/bsd/dev/blueline_gpu_mem.c
++++ b/bsd/dev/blueline_gpu_mem.c
+@@ -35,6 +35,12 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include "blueline_gpu_core.h"
++#include <sys/sysctl.h>
++/* 1007: USERPTR pages write-combined (BlueGPUUserClient.cpp). Off at boot: the first build that did
++ * it at once did not boot; switched on at run time (sysctl kern.bluegpu_uptr_wc=1) it can be watched. */
++int bluegpu_uptr_wc = 0;
++SYSCTL_INT(_kern, OID_AUTO, bluegpu_uptr_wc, CTLFLAG_RW | CTLFLAG_LOCKED, &bluegpu_uptr_wc, 0,
++    "1007: make USERPTR BOs write-combined instead of cleaning them at every submit");
+ 
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);	/* osfmk/arm64/machine_routines.c */
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);	/* 1004: kernel_map, no io_submap limit */
 diff --git iokit/Kernel/arm/BlueGPUUserClient.cpp iokit/Kernel/arm/BlueGPUUserClient.cpp
-index 8a9c059..bd2532b 100644
+index 8a9c059..5b548cb 100644
 --- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
 +++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
-@@ -72,6 +72,7 @@ extern "C" {
+@@ -72,6 +72,8 @@ extern "C" {
  extern void CleanPoC_DcacheRegion_Force(vm_offset_t va, size_t length);	/* osfmk/arm/caches_internal.h */
  extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
  extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 +extern void pmap_set_cache_attributes(ppnum_t, unsigned int);  /* osfmk/vm/pmap.h, kernel-private */
++extern int bluegpu_uptr_wc;                                     /* 1007: blueline_gpu_mem.c, sysctl */
  extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
  extern uint32_t blue_dpu_flip_settle(void);     /* 0157, BlueDPU.cpp */
  extern void blue_dpu_settle_skipped(void);      /* 0999, BlueDPU.cpp */
-@@ -103,6 +104,7 @@ struct BGBo {
+@@ -103,6 +105,7 @@ struct BGBo {
  	uint64_t t_clean;
  	uint32_t fence, wfence;         /* last use, last GPU write */
  	bool gpu_wrote, ro;
@@ -30,7 +51,7 @@ index 8a9c059..bd2532b 100644
  	char name[33];
  	BGBo *next;                     /* zombie list */
  };
-@@ -145,6 +147,8 @@ static struct {
+@@ -145,6 +148,8 @@ static struct {
  	uint64_t clean_ns, clean_bytes;  /* 0162: CPU cache maintenance of imports at submit */
  	uint32_t n_uclean;               /* 1006: and of userptr BOs (bluedrm's own memory) */
  	uint64_t uclean_ns, uclean_bytes;
@@ -39,7 +60,7 @@ index 8a9c059..bd2532b 100644
  	uint32_t n_clean;
  } g;
  
-@@ -310,6 +314,63 @@ blue_gpu_surface_wait(SweetSurface *s, uint32_t max_ms)
+@@ -310,6 +315,63 @@ blue_gpu_surface_wait(SweetSurface *s, uint32_t max_ms)
  
  /* ---- BOs -------------------------------------------------------------------------------- */
  
@@ -103,7 +124,7 @@ index 8a9c059..bd2532b 100644
  static void
  bg_bo_free(BGBo *b)
  {
-@@ -323,6 +384,9 @@ bg_bo_free(BGBo *b)
+@@ -323,6 +385,9 @@ bg_bo_free(BGBo *b)
  		(void)blue_gmem_sync();
  		blue_gmem_imp_free(b->gva, b->map_len);
  		if (b->kind == BG_UPTR && b->md != NULL) {
@@ -113,7 +134,7 @@ index 8a9c059..bd2532b 100644
  			b->md->complete();
  		}
  		break;
-@@ -419,7 +483,7 @@ bg_import_cache(BGBo *b, bool inval)
+@@ -419,7 +484,7 @@ bg_import_cache(BGBo *b, bool inval)
  		} else {
  			CleanPoC_DcacheRegion_Force((vm_offset_t)b->kva, (size_t)b->size);
  		}
@@ -122,7 +143,7 @@ index 8a9c059..bd2532b 100644
  		for (uint64_t o = 0; o < b->size;) {
  			IOByteCount len = 0;
  			addr64_t pa = b->md->getPhysicalSegment(o, &len, kIOMemoryMapperNone);
-@@ -814,7 +878,7 @@ again:
+@@ -814,7 +879,7 @@ again:
  			}
  		} else if (b->kind == BG_UPTR) {
  			/* NOSYNC (bluedrm: memory the CPU never touches after its first submit): cleaned once */
@@ -131,20 +152,29 @@ index 8a9c059..bd2532b 100644
  				uint64_t t0 = mach_absolute_time();
  				bg_import_cache(b, true);
  				g.uclean_ns += bg_abs_ns(t0);
-@@ -1051,6 +1115,12 @@ bg_userptr(BGCtx *c, struct blue_gpu_userptr *a)
+@@ -1051,6 +1116,21 @@ bg_userptr(BGCtx *c, struct blue_gpu_userptr *a)
  	b->ro = ro;
  	b->flags = ro ? BLUE_GPU_BO_GPU_READONLY : 0;
  	IOLockLock(g.lock);
-+	if (!ro) {
++	if (!ro && bluegpu_uptr_wc) {
++		static uint32_t said;
++		if (said < 8) {
++			said++;
++			printf("BLUEGPU UAPI: userptr %llu KiB of %s: making it write-combined\n",
++			    (unsigned long long)(a->size >> 10), c->comm);
++		}
 +		uint64_t t0 = mach_absolute_time();
 +		b->wc = bg_uptr_wc(b, true);
++		if (said < 8) {
++			printf("BLUEGPU UAPI: userptr: %s\n", b->wc ? "write-combined" : "left cacheable");
++		}
 +		g.wc_ns += bg_abs_ns(t0);
 +		g.n_wc += b->wc ? 1u : 0u;
 +	}
  	IOReturn ret = bg_import_map(b, md, a->size, ro);
  	if (ret == kIOReturnSuccess) {
  		ret = bg_insert(c, b);
-@@ -1065,6 +1135,11 @@ bg_userptr(BGCtx *c, struct blue_gpu_userptr *a)
+@@ -1065,6 +1145,11 @@ bg_userptr(BGCtx *c, struct blue_gpu_userptr *a)
  	}
  	IOLockUnlock(g.lock);
  	if (ret != kIOReturnSuccess) {
@@ -156,7 +186,7 @@ index 8a9c059..bd2532b 100644
  		md->complete();
  		md->release();
  		IOFree(b, sizeof(*b));
-@@ -1107,9 +1182,10 @@ bg_stats(void)
+@@ -1107,9 +1192,10 @@ bg_stats(void)
  	    g.n_submit, g.n_ib, g.n_wait, g.wait_ns / 1000, g.n_clean, g.clean_bytes >> 20, g.clean_ns / 1000, g.n_ring_full, g.n_busy, g.n_new, g.n_close, g.nconn,
  	    g.nbo_live, g.nzombie, (uint64_t)mi.free_granules * BLUE_GMEM_GRANULE >> 20, mi.pool_size >> 20,
  	    (uint64_t)mi.low_free * BLUE_GMEM_GRANULE >> 20, g.last_seq, bg_retired(), g.dead ? "; DEAD (hang)" : "");
