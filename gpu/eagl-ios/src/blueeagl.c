@@ -303,16 +303,24 @@ timeline_flush(void)
 /*
  * Only updates that drew count in the timeline, as eagl.c's "tl: g" counts only frames that drew: Core
  * Animation calls render_update every vsync of an animation and many draw nothing. An update drew
- * when it committed a command buffer (-[NBCommandBuffer commit], the Metal frontend's) on its thread.
+ * when a command buffer is committed (-[NBCommandBuffer commit], the Metal frontend's) after it and
+ * before the next update: Core Animation commits once render_update has returned.
  */
-static __thread int tl_in_update, tl_committed;
 static void (*orig_commit)(id, SEL);
+static pthread_mutex_t tl_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t tl_pending_began;
+static uint32_t tl_pending_us;
+static void timeline_record(uint64_t began, uint32_t us);
 
 static void
 my_commit(id self, SEL cmd)
 {
-	if (tl_in_update)
-		tl_committed = 1;
+	pthread_mutex_lock(&tl_lock);
+	if (tl_pending_began != 0) {
+		timeline_record(tl_pending_began, tl_pending_us);
+		tl_pending_began = 0;
+	}
+	pthread_mutex_unlock(&tl_lock);
 	orig_commit(self, cmd);
 }
 
@@ -329,23 +337,35 @@ timeline_watch_commits(void)
 	orig_commit = (void (*)(id, SEL))method_setImplementation(m, (IMP)my_commit);
 }
 
+static void
+timeline_record(uint64_t began, uint32_t us)
+{
+	timeline_began[timeline_count] = began;
+	timeline_us[timeline_count] = us;
+	timeline_frames++;
+	if (++timeline_count == 32) {
+		timeline_flush();
+	}
+}
+
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
 	uint64_t began = metal_timeline ? now_us() : 0;
 
-	tl_in_update = 1;
-	tl_committed = 0;
 	uintptr_t r = orig_render_update(server, update, flags);
-	tl_in_update = 0;
 
-	if (metal_timeline && (tl_committed || orig_commit == NULL)) {
-		timeline_began[timeline_count] = began;
-		timeline_us[timeline_count] = (uint32_t)(now_us() - began);
-		timeline_frames++;
-		if (++timeline_count == 32) {
-			timeline_flush();
+	if (metal_timeline) {
+		uint32_t us = (uint32_t)(now_us() - began);
+
+		pthread_mutex_lock(&tl_lock);
+		if (orig_commit == NULL) {
+			timeline_record(began, us);
+		} else {
+			tl_pending_began = began;       /* counts once a commit follows */
+			tl_pending_us = us;
 		}
+		pthread_mutex_unlock(&tl_lock);
 	}
 
 	if (calls_render++ < 6) {
