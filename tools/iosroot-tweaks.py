@@ -54,11 +54,14 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
         'datamigrator', 'backupd', 'thermalmonitord', 'keybagd', 'nfcd', 'biometrickitd', 'pearld',
         'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil', 'camera', 'ReportCrash',
         'osanalytics', 'lockdown', 'audio', 'jetsamproperties', 'purplebuddy', 'restore', 'usb',
-        'accessoryd', 'bird', 'homed', 'routined', 'duetexpertd', 'com.apple.dmd',
+        'accessoryd', 'bird', 'homed', 'routined', 'com.apple.dmd',
         'syncdefaultsd', 'photoanalysisd', 'avconferenced',
         # FairPlay needs the Secure Enclave: fairplayd restarts forever, and checkpointd's call
         # to it never returns, which hangs Photos (and anything else that asks checkpointd).
         'fairplayd')
+# (duetexpertd stays since 2026-12-14: it is Proactive's FaceSuggestions service, which
+# builds PosterBoard's "Add New Wallpaper" gallery; without it the gallery is empty and the
+# wallpaper can't be changed. It runs on demand and idles at ~0% CPU here.)
 
 # Jobs kept although a DENY word is in their label. CommCenter in its no-baseband
 # form (the job Wi-Fi-only iPads run; launchd loads it when the device tree has
