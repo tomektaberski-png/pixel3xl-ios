@@ -64,8 +64,8 @@ command -v xcodes >/dev/null || { printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/l
 xcodebuild -version
 
 # build
-(cd dxb && bash build.sh) 2>&1 | tee build.log; st=${PIPESTATUS[0]}
-if [ "$st" != 0 ]; then echo "=== compiler errors ==="; grep -n -B2 -A6 "error:" build.log | head -80; fi
+set +e; (cd dxb && bash build.sh) 2>&1 | tee build.log; st=${PIPESTATUS[0]}; set -e
+if [ "$st" != 0 ]; then echo "=== compiler errors ==="; grep -n -B2 -A6 "error:" build.log | head -80; exit "$st"; fi
 
 missing=0
 while read -r p; do
