@@ -1064,9 +1064,6 @@ blueeagl_init(void)
 	const char *argument;
 	void *library;
 
-	if (!window_server && !forced && (name == NULL || strcmp(name, "eagl-test") != 0)) {
-		return;                         /* not ours to touch */
-	}
 	/* A Metal client: a process other than the window server that draws with Metal itself,
 	 * e.g. the Astronomy and Pride wallpaper extensions, which abort or draw nothing without a
 	 * device. Only our device is registered: no CoreAnimation or EAGL hooks. Set in the
@@ -1080,6 +1077,9 @@ blueeagl_init(void)
 		setenv("MESA_SHADER_CACHE_DIR", "/private/var/mobile/Library/Caches/bluegl", 0);
 		say("metal client %s pid %d: %s\n", name, getpid(), metal_device() ? "device registered" : "no device");
 		return;
+	}
+	if (!window_server && !forced && (name == NULL || strcmp(name, "eagl-test") != 0)) {
+		return;                         /* not ours to touch */
 	}
 	say("blueeagl in %s pid %d (%s)\n", name, getpid(), forced ? "BLUEEAGL_FORCE" : "by name");
 	/* the kill switches, before anything else is done */
