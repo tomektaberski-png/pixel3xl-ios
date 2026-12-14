@@ -1,0 +1,104 @@
+Pixel 3 XL: per-job GPU timing in the 5 s stats (queue, run, waiter wake)
+
+During app open/close animations backboardd's GPU waits added up to 1.5-2 s
+per 5 s while the GPU was busy 1-4% of the time. A "BLUEGPU UAPI 5s jobs"
+line now splits each job's time on the GPU's own clock (CP_ALWAYS_ON, the
+stamps 0153 already writes): submit -> GPU start (queue), start -> end
+(run), and for a waiter that slept, end -> its wake.
+
+diff --git iokit/Kernel/arm/BlueGPUUserClient.cpp iokit/Kernel/arm/BlueGPUUserClient.cpp
+index 8f8d3f0..d5422fe 100644
+--- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
++++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+@@ -136,6 +136,12 @@ static struct {
+ 	uint64_t t_stat;
+ 	uint32_t n_submit, n_ib, n_wait, n_busy, n_ring_full, n_new, n_close;
+ 	uint64_t wait_ns, gpu_ticks;
++	/* 1005: per job, on the GPU's CP_ALWAYS_ON clock (19.2 MHz): submit -> GPU start (queue), start -> end
++	 * (run), and for a sleeping waiter, end -> its wake (wake). sub_ao: the clock at each submit, by seq. */
++	uint64_t sub_ao[32];
++	uint32_t timed;                 /* the last seq accounted */
++	uint32_t n_timed, n_woke;
++	uint64_t q_ticks, run_ticks, wake_ticks, q_max, run_max, wake_max;
+ 	uint64_t clean_ns, clean_bytes;  /* 0162: CPU cache maintenance of imports at submit */
+ 	uint32_t n_clean;
+ } g;
+@@ -191,6 +197,29 @@ bg_done(uint32_t f)
+ }
+ 
+ /* Lock held. The hang guard: fence progress, or nothing queued. */
++/* Lock held. 1005: account the jobs retired since the last call (the GPU keeps 32 slots of stamps). */
++static void
++bg_time_jobs(uint32_t cur)
++{
++	if ((int32_t)(cur - g.timed) > 32) {
++		g.timed = cur - 32;
++	}
++	while ((int32_t)(cur - g.timed) > 0) {
++		uint32_t s = ++g.timed;
++		uint64_t st, en;
++		if (s == 0 || !blue_gpu_core_times(s, &st, &en) || en < st) {
++			continue;
++		}
++		uint64_t sub = g.sub_ao[s & 31];
++		uint64_t q = sub != 0 && st >= sub ? st - sub : 0, run = en - st;
++		g.n_timed++;
++		g.q_ticks += q;
++		g.run_ticks += run;
++		g.q_max = MAX(g.q_max, q);
++		g.run_max = MAX(g.run_max, run);
++	}
++}
++
+ static void
+ bg_watch(void)
+ {
+@@ -198,6 +227,7 @@ bg_watch(void)
+ 		return;
+ 	}
+ 	uint32_t cur = blue_gpu_core_retired();
++	bg_time_jobs(cur);
+ 	if (cur != g.prog_val || bg_done(g.last_seq)) {
+ 		g.prog_val = cur;
+ 		g.t_prog = mach_absolute_time();
+@@ -250,6 +280,12 @@ bg_wait_locked(uint32_t f, uint64_t deadline_ns, IOReturn late)
+ 	if (waited) {
+ 		g.n_wait++;
+ 		g.wait_ns += bg_abs_ns(t0);
++		uint64_t st, en, now;
++		if (ret == kIOReturnSuccess && blue_gpu_core_times(f, &st, &en) && (now = blue_gpu_core_timestamp()) >= en) {
++			g.n_woke++;
++			g.wake_ticks += now - en;
++			g.wake_max = MAX(g.wake_max, now - en);
++		}
+ 	}
+ 	return ret;
+ }
+@@ -787,7 +823,11 @@ again:
+ 		g.t_prog = mach_absolute_time();        /* idle until now: the guard starts here */
+ 	}
+ 	for (uint64_t t0 = mach_absolute_time();;) {
++		uint64_t ao = blue_gpu_core_timestamp();
+ 		int e = blue_gpu_core_submit(iova, dw, n, &seq);
++		if (e == 0) {
++			g.sub_ao[seq & 31] = ao;
++		}
+ 		if (e == 0) {
+ 			break;
+ 		}
+@@ -1061,6 +1101,15 @@ bg_stats(void)
+ 	    g.n_submit, g.n_ib, g.n_wait, g.wait_ns / 1000, g.n_clean, g.clean_bytes >> 20, g.clean_ns / 1000, g.n_ring_full, g.n_busy, g.n_new, g.n_close, g.nconn,
+ 	    g.nbo_live, g.nzombie, (uint64_t)mi.free_granules * BLUE_GMEM_GRANULE >> 20, mi.pool_size >> 20,
+ 	    (uint64_t)mi.low_free * BLUE_GMEM_GRANULE >> 20, g.last_seq, bg_retired(), g.dead ? "; DEAD (hang)" : "");
++	if (g.n_timed != 0) {
++		/* ticks of 19.2 MHz -> us: x 10 / 192 */
++		printf("BLUEGPU UAPI 5s jobs: %u timed: queue avg %llu max %llu us, run avg %llu max %llu us; %u waiters woke"
++		    " avg %llu max %llu us after the end\n", g.n_timed, g.q_ticks * 10 / 192 / g.n_timed, g.q_max * 10 / 192,
++		    g.run_ticks * 10 / 192 / g.n_timed, g.run_max * 10 / 192, g.n_woke,
++		    g.n_woke ? g.wake_ticks * 10 / 192 / g.n_woke : 0, g.wake_max * 10 / 192);
++	}
++	g.n_timed = g.n_woke = 0;
++	g.q_ticks = g.run_ticks = g.wake_ticks = g.q_max = g.run_max = g.wake_max = 0;
+ 	g.t_stat = mach_absolute_time();
+ 	g.n_submit = g.n_ib = g.n_wait = g.n_busy = g.n_ring_full = g.n_new = g.n_close = 0;
+ 	g.wait_ns = 0;
