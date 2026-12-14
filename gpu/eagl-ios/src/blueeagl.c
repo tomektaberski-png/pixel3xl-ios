@@ -701,6 +701,46 @@ metal_no_cif10(void)
 }
 
 /*
+ * No display overdrive. IOMFBDisplay::needs_overdrive() answers from a flag of the display (LCD panels
+ * overdrive their pixels' response), and with it Core Animation keeps composing the same frame for about
+ * a second after every change, with display_overdrive passes (the trace of 14 Dec: 3-8 passes repeated
+ * unchanged for 1.2 s after each animation; GL mode has no overdrive and stops). The Pixel's panel is
+ * OLED. Every display class's table that holds IOMFBDisplay's answer gets Display's, which is false.
+ * overdrive=1 in blueeagl.args leaves it.
+ */
+#define VT_DISPLAYS             { 0x1d5b29df0UL, 0x1d5b2a5c0UL, 0x1d5b38788UL, 0x1d5b37f58UL }
+#define IOMFB_NEEDS_OVERDRIVE   0x1882f9430UL   /* ldr of the flag at +0x9f2, ubfx #41 */
+#define DISPLAY_NEEDS_OVERDRIVE 0x1883bd134UL   /* mov w0, #0; ret */
+#define IOMFB_NEEDS_OD_INSN     0x9127c808U     /* add x8, x0, #0x9f2 */
+
+static int words_overdrive;
+
+static void
+metal_no_overdrive(void)
+{
+	static const uintptr_t tables[] = VT_DISPLAYS;
+	char what[48];
+	unsigned replaced = 0;
+
+	if (slide == 0 || *(const uint32_t *)(IOMFB_NEEDS_OVERDRIVE + slide) != IOMFB_NEEDS_OD_INSN) {
+		say("metal: overdrive: not the QuartzCore this was read from; left alone\n");
+		return;
+	}
+	for (unsigned t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+		for (unsigned i = 0; i < 400; i++) {
+			uintptr_t slot = tables[t] + 0x10 + 8 * i;
+
+			if (*(const uintptr_t *)(slot + slide) == IOMFB_NEEDS_OVERDRIVE + slide) {
+				snprintf(what, sizeof(what), "needs_overdrive (table %u +%#x)", t, 8 * i);
+				if (replace_virtual(what, slot, IOMFB_NEEDS_OVERDRIVE, (void *)(DISPLAY_NEEDS_OVERDRIVE + slide)) != NULL)
+					replaced++;
+			}
+		}
+	}
+	say("metal: overdrive off in %u display tables\n", replaced);
+}
+
+/*
  * The extended-range pipelines CoreAnimation warms up. MetalContext makes, at its start, pipelines for every format
  * it might draw into -- BGRA8, RGBA16F, 551 and the deep framebuffer's 'b3a8' (550, RGB10A8_2P_XR10) -- even where
  * the display's framebuffer is BGRA8 (the journal of the third run: CADeviceUseCIF10 was already NO), and aborts when
@@ -926,6 +966,7 @@ blueeagl_init(void)
 			}
 			metal_timeline = strstr(words, "touch_lat=1") != NULL || strstr(blog_bootargs(), "touch_lat=1") != NULL;
 			thread_watch = strstr(words, "thr=1") != NULL;
+			words_overdrive = strstr(words, "overdrive=1") != NULL;
 			{
 				const char *mp = strstr(words, "m2vpri=");
 				m2v_pri = mp != NULL ? atoi(mp + 7) : 0;
@@ -943,6 +984,8 @@ blueeagl_init(void)
 			}
 		}
 		metal_no_cif10();
+		if (words_overdrive == 0)
+			metal_no_overdrive();
 		metal_device();
 		if (metal_timeline)
 			timeline_watch_commits();
