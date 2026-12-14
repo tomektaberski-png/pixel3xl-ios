@@ -1029,6 +1029,40 @@ metal_device(void)
 	return after == device;
 }
 
+/*
+ * Metal client: CAMetalLayer refuses the extended-range formats (550-555, the *_XR ones) on our device
+ * ("CAMetalLayerInvalid: unsupported extended range format"), which the Astronomy wallpaper (AegirPoster)
+ * asks for at launch: it aborted at every launch. Its layer gets BGRA8 (sRGB where the XR format was sRGB)
+ * instead, as backboardd's pipelines do (metal_wrap_pipelines).
+ */
+static void (*orig_set_pixel_format)(id, SEL, unsigned long);
+
+static void
+my_set_pixel_format(id layer, SEL selector, unsigned long format)
+{
+	if (format >= 550 && format <= 555) {
+		unsigned long instead = (format == 553 || format == 555) ? 81 : 80;     /* BGRA8Unorm(_sRGB) */
+		static int said;
+		if (!said++)
+			say("metal client: CAMetalLayer pixel format %lu -> %lu\n", format, instead);
+		format = instead;
+	}
+	orig_set_pixel_format(layer, selector, format);
+}
+
+static void
+metal_client_layer_formats(void)
+{
+	Class layer = objc_getClass("CAMetalLayer");
+	Method method = layer != Nil ? class_getInstanceMethod(layer, sel_registerName("setPixelFormat:")) : NULL;
+
+	if (method == NULL) {
+		say("metal client: no -[CAMetalLayer setPixelFormat:]; extended-range formats left as they are\n");
+		return;
+	}
+	orig_set_pixel_format = (void (*)(id, SEL, unsigned long))method_setImplementation(method, (IMP)my_set_pixel_format);
+}
+
 /* The GL library: beside this one (dladdr), or $BLUEEAGL_GL */
 static void *
 load_gl(void)
@@ -1076,6 +1110,7 @@ blueeagl_init(void)
 		setenv("FD_MESA_DEBUG", "noubwc,sysmem", 0);
 		setenv("MESA_SHADER_CACHE_DIR", "/private/var/mobile/Library/Caches/bluegl", 0);
 		say("metal client %s pid %d: %s\n", name, getpid(), metal_device() ? "device registered" : "no device");
+		metal_client_layer_formats();
 		return;
 	}
 	if (!window_server && !forced && (name == NULL || strcmp(name, "eagl-test") != 0)) {
