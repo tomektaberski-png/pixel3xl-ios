@@ -300,13 +300,46 @@ timeline_flush(void)
 	timeline_count = 0;
 }
 
+/*
+ * Only updates that drew count in the timeline, as eagl.c's "tl: g" counts only frames that drew: Core
+ * Animation calls render_update every vsync of an animation and many draw nothing. An update drew
+ * when it committed a command buffer (-[NBCommandBuffer commit], the Metal frontend's) on its thread.
+ */
+static __thread int tl_in_update, tl_committed;
+static void (*orig_commit)(id, SEL);
+
+static void
+my_commit(id self, SEL cmd)
+{
+	if (tl_in_update)
+		tl_committed = 1;
+	orig_commit(self, cmd);
+}
+
+static void
+timeline_watch_commits(void)
+{
+	Class c = objc_getClass("NBCommandBuffer");
+	Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName("commit")) : NULL;
+
+	if (m == NULL) {
+		say("metal: no -[NBCommandBuffer commit]: the timeline counts every render_update\n");
+		return;
+	}
+	orig_commit = (void (*)(id, SEL))method_setImplementation(m, (IMP)my_commit);
+}
+
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
 	uint64_t began = metal_timeline ? now_us() : 0;
-	uintptr_t r = orig_render_update(server, update, flags);
 
-	if (metal_timeline) {
+	tl_in_update = 1;
+	tl_committed = 0;
+	uintptr_t r = orig_render_update(server, update, flags);
+	tl_in_update = 0;
+
+	if (metal_timeline && (tl_committed || orig_commit == NULL)) {
 		timeline_began[timeline_count] = began;
 		timeline_us[timeline_count] = (uint32_t)(now_us() - began);
 		timeline_frames++;
@@ -891,6 +924,8 @@ blueeagl_init(void)
 		}
 		metal_no_cif10();
 		metal_device();
+		if (metal_timeline)
+			timeline_watch_commits();
 		if (thread_watch || m2v_pri > 0) {
 			pthread_t t;
 			pthread_create(&t, NULL, threads_watch, NULL);

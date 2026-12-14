@@ -18,7 +18,8 @@ for path in sys.argv[1:]:
         if m:
             t.append(int(m.group(1)))
         elif 'BLUEEAGL: tl: m ' in line:   # Metal mode: "tl: m FIRST began:us ..." (blueeagl.c)
-            t += [int(x.split(':')[0]) for x in line.split('tl: m ', 1)[1].split()[1:] if ':' in x]
+            t += [int(x.split(':')[0]) for x in line.split('tl: m ', 1)[1].split()[1:]
+                  if ':' in x and x.split(':')[0].isdigit()]   # a log line run into it leaves other words
     g = [(y - x) / 1000 for x, y in zip(t, t[1:])]
     anim = [x for x in g if 0 < x < 95]
     jank = [x for x in anim if x > 20]
