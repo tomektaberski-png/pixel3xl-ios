@@ -353,6 +353,7 @@ timeline_record(uint64_t began, uint32_t us)
  * then began_us:us:flags-before>flags-after:answer, 24 to a line. For why Core Animation asks for frames.
  */
 static int ru_log = -1;
+static unsigned long (*gl_calls)(void);         /* eagl.c's hakios_gl_calls, GL mode */
 static char ru_line[1024];
 static int ru_len, ru_count;
 
@@ -394,16 +395,17 @@ my_render_update(void *server, void *update, unsigned *flags)
 	uint64_t began = metal_timeline || ru_log ? now_us() : 0;
 	unsigned before = flags ? *flags : 0;
 	unsigned long area_before = ru_log && update != NULL ? update_area(update) : 0;
+	unsigned long calls_before = gl_calls != NULL ? gl_calls() : 0;
 
 	uintptr_t r = orig_render_update(server, update, flags);
 
 	if (ru_log) {
-		/* the last field: the update's shape in kilopixels before and after ("a/b"), in place of the answer */
-		unsigned long area_after = update != NULL ? update_area(update) : 0;
+		/* the last field, in place of the answer: the update's shape in kilopixels << 16 | the GL calls it made */
+		unsigned long calls = gl_calls != NULL ? gl_calls() - calls_before : 0;
 
 		(void)r;
 		ru_record(began, (uint32_t)(now_us() - began), before, flags ? *flags : 0,
-		    (uintptr_t)((area_before / 1000) << 16 | ((area_after / 1000) & 0xffff)));
+		    (uintptr_t)((area_before / 1000) << 16 | (calls > 0xffff ? 0xffff : calls)));
 	}
 
 	if (metal_timeline) {
@@ -1158,6 +1160,7 @@ blueeagl_init(void)
 	gl_function_values = (void (*)(void *, unsigned, unsigned, size_t, size_t, const float *))dlsym(library,
 	    "hakios_gl_function_values");
 	gl_function_refused = (void (*)(unsigned))dlsym(library, "hakios_gl_function_refused");
+	gl_calls = (unsigned long (*)(void))dlsym(library, "hakios_gl_calls");
 	if (window_server) {
 		if (cache == NULL) {
 			say("no shared cache range: window server hooks left out\n");

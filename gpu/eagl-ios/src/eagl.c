@@ -463,9 +463,19 @@ static const char *eagl_slot_name(unsigned offset);
 static void census_report(void);
 static void clear_now(struct eagl *e);
 
+/* every GL call of every context (blueeagl's "ru:" lines: what an update did in GL mode) */
+static volatile unsigned long all_gl_calls;
+
+__attribute__((visibility("default"))) unsigned long
+hakios_gl_calls(void)
+{
+	return all_gl_calls;
+}
+
 static void
 eagl_enter(struct eagl *e, unsigned offset)
 {
+	all_gl_calls++;
 	if (current != e) {
 		if (!hakios_gl_make_current(e->gl)) {
 			say("hakios-gl: the context cannot be made this thread's\n");
