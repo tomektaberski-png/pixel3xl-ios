@@ -656,6 +656,27 @@ ca_environment(void)
 			say("caenv: %s=%s\n", setting, equals + 1);
 		}
 	}
+	/* and env:NAME=VALUE words of /var/mobile/blueeagl.args, in GL mode too */
+	{
+		char words[256] = "";
+		FILE *f = fopen("/var/mobile/blueeagl.args", "r");
+
+		if (f != NULL) {
+			size_t got = fread(words, 1, sizeof(words) - 1, f);
+
+			words[got] = 0;
+			fclose(f);
+		}
+		for (char *w = strtok(words, " \t\n"); w != NULL; w = strtok(NULL, " \t\n")) {
+			char *eq;
+
+			if (strncmp(w, "env:", 4) == 0 && (eq = strchr(w + 4, '=')) != NULL && eq != w + 4) {
+				*eq = 0;
+				setenv(w + 4, eq + 1, 1);
+				say("caenv: %s=%s from blueeagl.args\n", w + 4, eq + 1);
+			}
+		}
+	}
 }
 
 /*
