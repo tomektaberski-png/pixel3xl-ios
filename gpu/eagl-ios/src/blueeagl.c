@@ -1010,8 +1010,22 @@ metal_device(void)
 		}
 	}
 	mkdir("/private/var/mobile/Library/Caches", 0755);
+	/*
+	 * The pipeline and ir3 caches. A directory this process cannot write (made by root when backboardd
+	 * once ran as root) kept nothing: every boot compiled each Core Animation pipeline again, 40-100 ms
+	 * each on the render thread, which were most of the stutters left. Such a process uses a directory
+	 * of its own user instead.
+	 */
+	char cache[96];
+
 	mkdir(METAL_CACHE, 0755);
-	if ((device = open_device(METAL_VULKAN, METAL_CACHE, 1, metal_missing)) == NULL) {
+	strlcpy(cache, METAL_CACHE, sizeof(cache));
+	if (access(METAL_CACHE, W_OK) != 0 || (access(METAL_CACHE "/ir3", F_OK) == 0 && access(METAL_CACHE "/ir3", W_OK) != 0)) {
+		snprintf(cache, sizeof(cache), METAL_CACHE "-%u", (unsigned)getuid());
+		mkdir(cache, 0755);
+		say("metal: %s is not writable: caches in %s\n", METAL_CACHE, cache);
+	}
+	if ((device = open_device(METAL_VULKAN, cache, 1, metal_missing)) == NULL) {
 		char text[512] = "";
 
 		if (first_problem != NULL) {

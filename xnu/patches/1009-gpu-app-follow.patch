@@ -1,0 +1,104 @@
+Pixel 3 XL: while backboardd draws, app GPU jobs wait for its next frame (behind a sysctl)
+
+The stutter left after 1007 comes mostly in bursts while one app opens: the
+Weather app's 15-20 ms jobs land in the one ring just before backboardd's frame
+(queue up to 64 ms), and the screen runs at 30 fps for a few seconds. 1008's
+gate never held anything (apps keep one job in flight). With
+kern.bluegpu_app_follow=N, while backboardd submitted in the last 50 ms, a
+submit from any other client waits up to N ms for backboardd's next submit, so
+the app's job runs right after the compositor's frame. Off at boot (0).
+Logged per 5 s as "BLUEGPU UAPI 5s follow".
+diff --git bsd/dev/blueline_gpu_mem.c bsd/dev/blueline_gpu_mem.c
+index 79000d0..0f9faac 100644
+--- a/bsd/dev/blueline_gpu_mem.c
++++ b/bsd/dev/blueline_gpu_mem.c
+@@ -45,6 +45,10 @@ SYSCTL_INT(_kern, OID_AUTO, bluegpu_uptr_dirty, CTLFLAG_RW | CTLFLAG_LOCKED, &bl
+ int bluegpu_app_gate = 0;
+ SYSCTL_INT(_kern, OID_AUTO, bluegpu_app_gate, CTLFLAG_RW | CTLFLAG_LOCKED, &bluegpu_app_gate, 0,
+     "1008: ms an app's GPU submit may wait for the apps' previous job (0: off)");
++/* 1009: while backboardd draws, an app's GPU job waits up to this many ms for backboardd's next submit; 0: off */
++int bluegpu_app_follow = 0;
++SYSCTL_INT(_kern, OID_AUTO, bluegpu_app_follow, CTLFLAG_RW | CTLFLAG_LOCKED, &bluegpu_app_follow, 0,
++    "1009: ms an app's GPU submit may wait for backboardd's next one while it draws (0: off)");
+ 
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);	/* osfmk/arm64/machine_routines.c */
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);	/* 1004: kernel_map, no io_submap limit */
+diff --git iokit/Kernel/arm/BlueGPUUserClient.cpp iokit/Kernel/arm/BlueGPUUserClient.cpp
+index c71e603..f649720 100644
+--- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
++++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+@@ -74,7 +74,8 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern unsigned int pmap_get_refmod(ppnum_t pn);                /* osfmk/vm/pmap.h */
+ extern void pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, unsigned int options, void *arg);
+-extern int bluegpu_app_gate;                                    /* 1008: blueline_gpu_mem.c, sysctl */
++extern int bluegpu_app_gate;
++extern int bluegpu_app_follow;                                  /* 1009: blueline_gpu_mem.c, sysctl */                                    /* 1008: blueline_gpu_mem.c, sysctl */
+ extern int bluegpu_uptr_dirty;                                  /* 1007: blueline_gpu_mem.c, sysctl */
+ extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+ extern uint32_t blue_dpu_flip_settle(void);     /* 0157, BlueDPU.cpp */
+@@ -154,6 +155,10 @@ static struct {
+ 	uint32_t app_seq;                /* 1008: the last job of a client other than backboardd */
+ 	uint32_t n_gate;
+ 	uint64_t gate_ns;
++	uint32_t ui_submits;             /* 1009: backboardd's submits, and when its last one was */
++	uint64_t t_ui;
++	uint32_t n_follow, n_follow_late;
++	uint64_t follow_ns;
+ } g;
+ 
+ /* ---------------------------------------------------------------------------------------- */
+@@ -790,6 +795,29 @@ again:
+ 			goto out;
+ 		}
+ 	}
++	/*
++	 * 1009: while backboardd draws (it submitted in the last 50 ms), an app's job waits for backboardd's
++	 * next submit, at most bluegpu_app_follow ms, and so runs after the compositor's frame instead of
++	 * in front of it: the Weather app's 15-20 ms jobs held backboardd's frames back by up to 64 ms.
++	 */
++	if (bluegpu_app_follow > 0 && strncmp(c->comm, "backboardd", sizeof(c->comm)) != 0 && g.t_ui != 0 &&
++	    bg_abs_ns(g.t_ui) < 50000000ull) {
++		uint32_t seen = g.ui_submits;
++		uint64_t t0 = mach_absolute_time(), lim;
++		nanoseconds_to_absolutetime((uint64_t)bluegpu_app_follow * 1000000ull, &lim);
++		while (!g.dead && g.ui_submits == seen && mach_absolute_time() - t0 < lim) {
++			uint64_t abs;
++			nanoseconds_to_absolutetime((uint64_t)BG_POLL_US * 1000ull, &abs);
++			(void)IOLockSleepDeadline(g.lock, &g.wake, mach_absolute_time() + abs, THREAD_UNINT);
++		}
++		g.n_follow++;
++		g.n_follow_late += g.ui_submits == seen;
++		g.follow_ns += bg_abs_ns(t0);
++		if (g.dead) {
++			ret = kIOReturnNotReady;
++			goto out;
++		}
++	}
+ 	gen = g.gen;
+ 	n = 0;
+ 	for (uint32_t i = 0; i < a->nr_bos; i++) {
+@@ -932,6 +960,10 @@ again:
+ 	g.last_seq = seq;
+ 	if (strncmp(c->comm, "backboardd", sizeof(c->comm)) != 0) {
+ 		g.app_seq = seq;
++	} else {
++		g.ui_submits++;
++		g.t_ui = mach_absolute_time();
++		IOLockWakeup(g.lock, &g.wake, false);   /* 1009: apps waiting for this frame */
+ 	}
+ 	c->q[a->queueid].last = seq;
+ 	for (uint32_t i = 0; i < a->nr_bos; i++) {
+@@ -1200,6 +1232,12 @@ bg_stats(void)
+ 	}
+ 	g.n_gate = 0;
+ 	g.gate_ns = 0;
++	if (g.n_follow) {
++		printf("BLUEGPU UAPI 5s follow: %u app submits held for backboardd's (%u until the limit), %llu us in all\n",
++		    g.n_follow, g.n_follow_late, g.follow_ns / 1000);
++	}
++	g.n_follow = g.n_follow_late = 0;
++	g.follow_ns = 0;
+ 	g.n_timed = g.n_woke = 0;
+ 	g.q_ticks = g.run_ticks = g.wake_ticks = g.q_max = g.run_max = g.wake_max = 0;
+ 	g.t_stat = mach_absolute_time();
