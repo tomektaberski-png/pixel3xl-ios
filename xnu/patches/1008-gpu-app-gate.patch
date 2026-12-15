@@ -1,0 +1,95 @@
+Pixel 3 XL: hold an app's GPU job while the apps' previous one is in the ring (behind a sysctl)
+
+All clients share one ring, in submit order. With xl-k21 (1007), the remaining
+stutter is single missed frames: backboardd's frame queues behind app jobs
+(queue up to ~58 ms, app jobs up to ~20 ms each). With kern.bluegpu_app_gate=N,
+a submit from any client but backboardd waits up to N ms while the last app
+job is unfinished, so backboardd's frame waits behind at most one app job.
+Off at boot (0). Logged per 5 s as "BLUEGPU UAPI 5s gate".
+diff --git bsd/dev/blueline_gpu_mem.c bsd/dev/blueline_gpu_mem.c
+index d037282..79000d0 100644
+--- a/bsd/dev/blueline_gpu_mem.c
++++ b/bsd/dev/blueline_gpu_mem.c
+@@ -41,6 +41,10 @@
+ int bluegpu_uptr_dirty = 1;
+ SYSCTL_INT(_kern, OID_AUTO, bluegpu_uptr_dirty, CTLFLAG_RW | CTLFLAG_LOCKED, &bluegpu_uptr_dirty, 0,
+     "1007: at a submit, clean only the USERPTR pages modified since their last clean");
++/* 1008: an app's GPU job waits up to this many ms for its clients' previous one (BlueGPUUserClient.cpp); 0: off */
++int bluegpu_app_gate = 0;
++SYSCTL_INT(_kern, OID_AUTO, bluegpu_app_gate, CTLFLAG_RW | CTLFLAG_LOCKED, &bluegpu_app_gate, 0,
++    "1008: ms an app's GPU submit may wait for the apps' previous job (0: off)");
+ 
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);	/* osfmk/arm64/machine_routines.c */
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);	/* 1004: kernel_map, no io_submap limit */
+diff --git iokit/Kernel/arm/BlueGPUUserClient.cpp iokit/Kernel/arm/BlueGPUUserClient.cpp
+index e392c8a..c71e603 100644
+--- a/iokit/Kernel/arm/BlueGPUUserClient.cpp
++++ b/iokit/Kernel/arm/BlueGPUUserClient.cpp
+@@ -74,6 +74,7 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern unsigned int pmap_get_refmod(ppnum_t pn);                /* osfmk/vm/pmap.h */
+ extern void pmap_clear_refmod_options(ppnum_t pn, unsigned int mask, unsigned int options, void *arg);
++extern int bluegpu_app_gate;                                    /* 1008: blueline_gpu_mem.c, sysctl */
+ extern int bluegpu_uptr_dirty;                                  /* 1007: blueline_gpu_mem.c, sysctl */
+ extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+ extern uint32_t blue_dpu_flip_settle(void);     /* 0157, BlueDPU.cpp */
+@@ -150,6 +151,9 @@ static struct {
+ 	uint64_t uclean_ns, uclean_bytes;
+ 	uint32_t n_udirty;               /* 1007: of those, by modified pages only */
+ 	uint32_t n_clean;
++	uint32_t app_seq;                /* 1008: the last job of a client other than backboardd */
++	uint32_t n_gate;
++	uint64_t gate_ns;
+ } g;
+ 
+ /* ---------------------------------------------------------------------------------------- */
+@@ -765,6 +769,27 @@ bg_submit(BGCtx *c, struct blue_gpu_submit *a, const struct blue_gpu_submit_bo *
+ 		goto out;
+ 	}
+ again:
++	/*
++	 * 1008: an app's job waits (at most bluegpu_app_gate ms) while its clients' previous job is still
++	 * in the ring, so a frame of backboardd's queues behind one app job, not a train of them.
++	 */
++	if (bluegpu_app_gate > 0 && g.app_seq != 0 && strncmp(c->comm, "backboardd", sizeof(c->comm)) != 0 &&
++	    !bg_done(g.app_seq)) {
++		uint64_t t0 = mach_absolute_time(), lim;
++		nanoseconds_to_absolutetime((uint64_t)bluegpu_app_gate * 1000000ull, &lim);
++		while (!g.dead && !bg_done(g.app_seq) && mach_absolute_time() - t0 < lim) {
++			uint64_t abs;
++			nanoseconds_to_absolutetime((uint64_t)BG_POLL_US * 1000ull, &abs);
++			(void)IOLockSleepDeadline(g.lock, &g.wake, mach_absolute_time() + abs, THREAD_UNINT);
++			bg_watch();
++		}
++		g.n_gate++;
++		g.gate_ns += bg_abs_ns(t0);
++		if (g.dead) {
++			ret = kIOReturnNotReady;
++			goto out;
++		}
++	}
+ 	gen = g.gen;
+ 	n = 0;
+ 	for (uint32_t i = 0; i < a->nr_bos; i++) {
+@@ -905,6 +930,9 @@ again:
+ 		}
+ 	}
+ 	g.last_seq = seq;
++	if (strncmp(c->comm, "backboardd", sizeof(c->comm)) != 0) {
++		g.app_seq = seq;
++	}
+ 	c->q[a->queueid].last = seq;
+ 	for (uint32_t i = 0; i < a->nr_bos; i++) {
+ 		BGBo *b = bg_lookup(c, bos[i].handle);
+@@ -1167,6 +1195,11 @@ bg_stats(void)
+ 		    g.run_ticks * 10 / 192 / g.n_timed, g.run_max * 10 / 192, g.n_woke,
+ 		    g.n_woke ? g.wake_ticks * 10 / 192 / g.n_woke : 0, g.wake_max * 10 / 192);
+ 	}
++	if (g.n_gate) {
++		printf("BLUEGPU UAPI 5s gate: %u app submits held, %llu us in all\n", g.n_gate, g.gate_ns / 1000);
++	}
++	g.n_gate = 0;
++	g.gate_ns = 0;
+ 	g.n_timed = g.n_woke = 0;
+ 	g.q_ticks = g.run_ticks = g.wake_ticks = g.q_max = g.run_max = g.wake_max = 0;
+ 	g.t_stat = mach_absolute_time();
