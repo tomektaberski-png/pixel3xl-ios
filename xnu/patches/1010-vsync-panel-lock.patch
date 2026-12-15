@@ -28,7 +28,7 @@ index 0f9faac..1adee61 100644
  extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);	/* osfmk/arm64/machine_routines.c */
  extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);	/* 1004: kernel_map, no io_submap limit */
 diff --git iokit/Kernel/arm/BlueDPU.cpp iokit/Kernel/arm/BlueDPU.cpp
-index 7efa053..560aa4f 100644
+index 7efa053..e0e9fc1 100644
 --- a/iokit/Kernel/arm/BlueDPU.cpp
 +++ b/iokit/Kernel/arm/BlueDPU.cpp
 @@ -386,6 +386,7 @@ static bool bd_done_live;       /* pp_done latched during the survey: frames are
@@ -39,21 +39,34 @@ index 7efa053..560aa4f 100644
  
  static inline uint32_t
  mdp_rd(uint32_t off)
-@@ -1443,6 +1444,13 @@ bd_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -651,6 +652,18 @@ bd_rate_measure(const struct bd_state *st, const char *tag, uint32_t ms, struct
+ #undef BD_HZ10
+ }
+ 
++/* 1010: the panel's frame from a rate measurement, for the vsync timer's phase lock (blue_dpu_frame_phase) */
++static void
++bd_frame_set(const struct bd_rate *rate)
++{
++	if (rate->rd_min_us != 0 && rate->rd_max_us != 0) {
++		bd_frame_us = (rate->rd_min_us + rate->rd_max_us) / 2;
++	} else if (rate->rdptr != 0) {
++		bd_frame_us = rate->us / rate->rdptr;
++	}
++	IOLog("BLUE DPU: panel frame %u us (vsync timer locks to it, 1010)\n", bd_frame_us);
++}
++
+ static void
+ bd_survey(struct bd_state *st)
+ {
+@@ -1443,6 +1456,7 @@ bd_thread(__unused void *arg, __unused wait_result_t wr)
  	bd_regs_record(&bd_st);
  	bd_rate_measure(&bd_st, "rate", 1000, &rate);
  	bd_done_live = rate.done != 0;
-+	/* 1010: the panel's frame, for the vsync timer's phase lock (blue_dpu_frame_phase) */
-+	if (rate.rd_min_us != 0 && rate.rd_max_us != 0) {
-+		bd_frame_us = (rate.rd_min_us + rate.rd_max_us) / 2;
-+	} else if (rate.rdptr != 0) {
-+		bd_frame_us = rate.us / rate.rdptr;
-+	}
-+	IOLog("BLUE DPU: panel frame %u us (vsync timer locks to it, 1010)\n", bd_frame_us);
++	bd_frame_set(&rate);
  	if (bd_mode >= 2) {
  		bd_test(&bd_st);
  	}
-@@ -1808,6 +1816,33 @@ blue_dpu_flip_tick(void)
+@@ -1808,6 +1822,33 @@ blue_dpu_flip_tick(void)
  	return why != NULL;
  }
  
@@ -87,6 +100,14 @@ index 7efa053..560aa4f 100644
  /* Halt / restart (PEHaltRestart): back to the panel buffer, no more flips. */
  void
  blue_dpu_flip_stop(const char *why)
+@@ -1903,6 +1944,7 @@ bd_flip_setup(void)
+ 	bd_regs_record(&bd_st);
+ 	bd_rate_measure(&bd_st, "rate (100 ms)", 100, &rate);
+ 	bd_done_live = rate.done != 0;
++	bd_frame_set(&rate);
+ 	uint32_t stride = (bd_lw * 4 + 255) & ~255u;        /* backboardd: 4608 for 1125 */
+ 	const char *bad = bd_fit ? bd_plan_fit(&bd_st, bd_lw, bd_lh, stride, &bd_fplan) :
+ 	    bd_plan_crop(&bd_st, bd_lw, bd_lh, stride, &bd_fplan);
 diff --git iokit/Kernel/arm/SweetFramebuffer.cpp iokit/Kernel/arm/SweetFramebuffer.cpp
 index 819fe18..cbbb196 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
