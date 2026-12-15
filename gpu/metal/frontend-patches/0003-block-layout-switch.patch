@@ -1,0 +1,38 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 8059b7b..988ea20 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -6259,6 +6259,12 @@ static void fillBaseLimits(id device);
+ // (DVMLinearTextureLayout); any other format is refused, with the reason, rather than answered with a guessed shape.
+ - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)d deallocator:(void (^)(void *,NSUInteger))deallocator {
+  DVMLinearTextureLayout *layout=[DVMLinearTextureLayout layoutWithDescriptor:d];
++ if(getenv("NATIVE_METAL_LAYOUT_LOG")) {   // (pixel3-ios) what CoreAnimation hands over in a block-compressed layout
++  static std::atomic<unsigned> logged{0};
++  if(logged++<300 && d)fprintf(stderr,"%s: native-metal: no-copy texture format %lu %lux%lu levels %lu length %lu layout size %lu first bytes %08x %08x\n",
++                               getprogname(),(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,
++                               (unsigned long)length,(unsigned long)(layout?layout.size:0),bytes?((const uint32_t *)bytes)[0]:0,bytes?((const uint32_t *)bytes)[1]:0);
++ }
+  if(layout && length==0)length=layout.size;
+  if(!layout||!bytes||length<layout.size){
+   NBLOG(@"native-metal: newTextureWithBytesNoCopy:length:descriptor:deallocator: is made only over DroidVM's layout of a block-compressed format (format %lu, %lu bytes)",
+@@ -6275,7 +6281,19 @@ static void fillBaseLimits(id device);
+  return texture;
+ }
+ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed {
+- (void)backed;
++ // (pixel3-ios) NATIVE_METAL_LAYOUT_LOG=1: each request on standard error (the first 300); NATIVE_METAL_BLOCK_LAYOUT=0: no layout
++ // for a block-compressed format, so CoreAnimation does not hand this device compressed image data laid out for it (Spotlight's
++ // app icons, ASTC 4x4, were drawn empty in Metal mode and not in GL mode).
++ static const bool logLayouts=getenv("NATIVE_METAL_LAYOUT_LOG")!=nullptr;
++ static const bool noBlockLayouts=getenv("NATIVE_METAL_BLOCK_LAYOUT") && !strcmp(getenv("NATIVE_METAL_BLOCK_LAYOUT"),"0");
++ static std::atomic<unsigned> logged{0};
++ NSUInteger blockBytes=0,blockWidth=0,blockHeight=0;
++ const bool block=d && dvmBlockFormat(d.pixelFormat,blockBytes,blockWidth,blockHeight);
++ if(logLayouts && d && logged++<300)
++  fprintf(stderr,"%s: native-metal: layout format %lu %lux%lu levels %lu slices %lu type %lu usage %lx storage %lu backed %d%s\n",getprogname(),
++          (unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,(unsigned long)d.arrayLength,
++          (unsigned long)d.textureType,(unsigned long)d.usage,(unsigned long)d.storageMode,(int)backed,block && noBlockLayouts?" REFUSED (NATIVE_METAL_BLOCK_LAYOUT=0)":"");
++ if(block && noBlockLayouts)return nil;
+  DVMLinearTextureLayout *layout=[DVMLinearTextureLayout layoutWithDescriptor:d];
+  if(!layout)NBLOG(@"native-metal: newTextureLayoutWithDescriptor:isHeapOrBufferBacked: has no layout for format %lu (Apple's is not known)",(unsigned long)d.pixelFormat);
+  return layout;
