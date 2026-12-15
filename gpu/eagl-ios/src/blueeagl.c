@@ -1210,6 +1210,19 @@ blueeagl_init(void)
 					setenv(w + 4, eq + 1, 1);
 					say("metal: %s=%s from blueeagl.args\n", w + 4, eq + 1);
 				}
+				/* stderr:PATH: the render server's standard error (launchd gives it none) appended to PATH, for
+				 * the frontend's own reports there (env:NATIVE_METAL_TIMING=1: its telemetry table every 20 s,
+				 * texture formats and the last refused surface; env:NMB_LOG_STDERR=1: its problem lines) */
+				else if (strncmp(w, "stderr:", 7) == 0 && w[7] == '/') {
+					int fd = open(w + 7, O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+					if (fd >= 0) {
+						dup2(fd, 2);
+						close(fd);
+						say("metal: standard error to %s\n", w + 7);
+					} else
+						say("metal: stderr:%s: cannot open\n", w + 7);
+				}
 			}
 		}
 		metal_no_cif10();
