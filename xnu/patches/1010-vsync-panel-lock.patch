@@ -1,0 +1,131 @@
+Pixel 3 XL: lock CoreAnimation's vsync timer to the panel's frame
+
+The vsync notification is a timer on absolute 60.000 Hz deadlines (0996), but
+the panel refreshes every ~16.70 ms (59.8 Hz, rd_ptr intervals 16676-16729 us):
+the timer went round the panel every ~5.6 s, and frames finished right at the
+DPU's latch missed it. This was the steady ~4 slow frames per 5 s left once the
+GPU had headroom. BlueDPU measures the frame at start and answers where the
+panel is in its frame from the read pointer's line counter; each tick goes to
+the start of the panel's next frame. On by default; kern.sweetfb_vsync_lock=0
+gives the free 60 Hz timer back, N > 1 adds N - 1 us; kern.sweetfb_vsync_locked
+counts the ticks placed this way.
+diff --git bsd/dev/blueline_gpu_mem.c bsd/dev/blueline_gpu_mem.c
+index 0f9faac..1adee61 100644
+--- a/bsd/dev/blueline_gpu_mem.c
++++ b/bsd/dev/blueline_gpu_mem.c
+@@ -49,6 +49,13 @@ SYSCTL_INT(_kern, OID_AUTO, bluegpu_app_gate, CTLFLAG_RW | CTLFLAG_LOCKED, &blue
+ int bluegpu_app_follow = 0;
+ SYSCTL_INT(_kern, OID_AUTO, bluegpu_app_follow, CTLFLAG_RW | CTLFLAG_LOCKED, &bluegpu_app_follow, 0,
+     "1009: ms an app's GPU submit may wait for backboardd's next one while it draws (0: off)");
++/* 1010: the vsync timer (SweetFramebuffer.cpp) ticks at the panel's frame start + (N - 1) us; 0: free 60 Hz */
++int sweetfb_vsync_lock = 1;
++uint64_t sweetfb_vsync_locked;
++SYSCTL_INT(_kern, OID_AUTO, sweetfb_vsync_lock, CTLFLAG_RW | CTLFLAG_LOCKED, &sweetfb_vsync_lock, 0,
++    "1010: vsync ticks at the panel's frame start + (N - 1) us; 0: a free 60 Hz timer");
++SYSCTL_QUAD(_kern, OID_AUTO, sweetfb_vsync_locked, CTLFLAG_RD | CTLFLAG_LOCKED, &sweetfb_vsync_locked,
++    "1010: vsync ticks placed from the panel's line counter");
+ 
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);	/* osfmk/arm64/machine_routines.c */
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);	/* 1004: kernel_map, no io_submap limit */
+diff --git iokit/Kernel/arm/BlueDPU.cpp iokit/Kernel/arm/BlueDPU.cpp
+index 7efa053..560aa4f 100644
+--- a/iokit/Kernel/arm/BlueDPU.cpp
++++ b/iokit/Kernel/arm/BlueDPU.cpp
+@@ -386,6 +386,7 @@ static bool bd_done_live;       /* pp_done latched during the survey: frames are
+ static int bd_mode, bd_delay, bd_hold_ms = 5000, bd_keep, bd_target = 1;
+ static struct bd_state bd_st;
+ static struct bd_smmu_snap bd_smmu_base;
++static uint32_t bd_frame_us;    /* 1010: the panel's frame length, measured at start (rd_ptr intervals) */
+ 
+ static inline uint32_t
+ mdp_rd(uint32_t off)
+@@ -1443,6 +1444,13 @@ bd_thread(__unused void *arg, __unused wait_result_t wr)
+ 	bd_regs_record(&bd_st);
+ 	bd_rate_measure(&bd_st, "rate", 1000, &rate);
+ 	bd_done_live = rate.done != 0;
++	/* 1010: the panel's frame, for the vsync timer's phase lock (blue_dpu_frame_phase) */
++	if (rate.rd_min_us != 0 && rate.rd_max_us != 0) {
++		bd_frame_us = (rate.rd_min_us + rate.rd_max_us) / 2;
++	} else if (rate.rdptr != 0) {
++		bd_frame_us = rate.us / rate.rdptr;
++	}
++	IOLog("BLUE DPU: panel frame %u us (vsync timer locks to it, 1010)\n", bd_frame_us);
+ 	if (bd_mode >= 2) {
+ 		bd_test(&bd_st);
+ 	}
+@@ -1808,6 +1816,33 @@ blue_dpu_flip_tick(void)
+ 	return why != NULL;
+ }
+ 
++/*
++ * 1010: where the panel is in its frame: the read pointer's line counter (PP_INT_COUNT_VAL[15:0],
++ * reset to PP_VSYNC_INIT_VAL at each TE and counted at the tear check clock / sync_vsync) gives the
++ * microseconds since this frame began; frame_us is the frame's length. 0 when there is no panel
++ * state to read.
++ */
++extern "C" int
++blue_dpu_frame_phase(uint32_t *into_us, uint32_t *frame_us)
++{
++	if (bd_mdss == NULL || bd_st.pp < 0 || bd_frame_us < 12000 || bd_frame_us > 20000) {
++		return 0;
++	}
++	uint32_t ppb = PP_BASE((uint32_t)bd_st.pp);
++	uint32_t vs = mdp_rd(ppb + PP_SYNC_CONFIG_VSYNC) & 0xffff, init = mdp_rd(ppb + PP_VSYNC_INIT_VAL) & 0xffff;
++	uint32_t line = mdp_rd(ppb + PP_INT_COUNT_VAL) & 0xffff;
++	if (vs == 0 || line < init) {
++		return 0;
++	}
++	uint64_t us = (uint64_t)(line - init) * vs * 1000000ULL / BD_VSYNC_CLK;
++	if (us >= bd_frame_us + 2000) {
++		return 0;               /* past a frame: autorefresh stopped (panel asleep) */
++	}
++	*into_us = (uint32_t)(us < bd_frame_us ? us : bd_frame_us - 1);
++	*frame_us = bd_frame_us;
++	return 1;
++}
++
+ /* Halt / restart (PEHaltRestart): back to the panel buffer, no more flips. */
+ void
+ blue_dpu_flip_stop(const char *why)
+diff --git iokit/Kernel/arm/SweetFramebuffer.cpp iokit/Kernel/arm/SweetFramebuffer.cpp
+index 819fe18..cbbb196 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -87,6 +87,9 @@ extern "C" int blue_dpu_unflip(const char *why);
+ extern "C" int blue_dpu_scanout(void);
+ extern "C" void blue_bw_park(int park);       /* 0211, bsd/dev/blueline_bw.c */
+ extern "C" int blue_dpu_flip_tick(void);
++extern "C" int blue_dpu_frame_phase(uint32_t *into_us, uint32_t *frame_us);	/* 1010 */
++extern "C" int sweetfb_vsync_lock;		/* 1010: bsd/dev/blueline_gpu_mem.c, sysctl */
++extern "C" uint64_t sweetfb_vsync_locked;
+ /* Brightness (0150, BlueBacklight.cpp). */
+ extern void blue_bl_start(IOService *fb);
+ extern void blue_bl_tick(IOLock *present);
+@@ -525,6 +528,27 @@ AppleCLCD::armVsync(IOTimerEventSource *t)
+ 		return;
+ 	}
+ 	uint64_t now = mach_absolute_time();
++	/*
++	 * 1010: the panel refreshes every ~16.70 ms (59.8 Hz), the timer every 16.667 ms: CoreAnimation's
++	 * vsync went round the panel's every ~5.6 s, and frames finished right at the DPU's latch missed
++	 * it (single dropped frames, ~4 in each 5 s). Each tick goes to the start of the panel's next
++	 * frame (plus sweetfb_vsync_lock - 1 us), read from the DPU's line counter.
++	 */
++	uint32_t into_us, frame_us;
++	if (sweetfb_vsync_lock > 0 && blue_dpu_frame_phase(&into_us, &frame_us)) {
++		uint64_t into, per, off;
++		nanoseconds_to_absolutetime((uint64_t)into_us * 1000ULL, &into);
++		nanoseconds_to_absolutetime((uint64_t)frame_us * 1000ULL, &per);
++		nanoseconds_to_absolutetime((uint64_t)(sweetfb_vsync_lock - 1) * 1000ULL, &off);
++		uint64_t next = now - into + per + off;
++		while (next < now + per / 2) {
++			next += per;
++		}
++		fVsyncNext = next;
++		sweetfb_vsync_locked++;
++		t->wakeAtTime(kIOTimeOptionsWithLeeway, fVsyncNext, 0);
++		return;
++	}
+ 	if (fVsyncNext == 0 || fVsyncNext + fVsyncPeriod < now) {
+ 		fVsyncNext = now;
+ 	}
