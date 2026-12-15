@@ -1018,6 +1018,15 @@ metal_device(void)
 	 */
 	char cache[96];
 
+	/*
+	 * Turnip draws every render pass straight to memory unless blueeagl.args says otherwise. Core
+	 * Animation splits a frame into 5-25 passes, most over the whole 1125x2313 target with a load, a
+	 * store and a few draws: in GMEM each one loads and stores the whole target through the tiles,
+	 * 1.3 ms against 0.26 ms in system memory (MESA_GPU_TRACES=print). The same app-switch sequence
+	 * took 5.7 ms of GPU per command buffer with TU_DEBUG=gmem, 5.3 ms with Turnip's own choice and
+	 * 1.9 ms with sysmem.
+	 */
+	setenv("TU_DEBUG", "sysmem", 0);
 	mkdir(METAL_CACHE, 0755);
 	strlcpy(cache, METAL_CACHE, sizeof(cache));
 	if (access(METAL_CACHE, W_OK) != 0 || (access(METAL_CACHE "/ir3", F_OK) == 0 && access(METAL_CACHE "/ir3", W_OK) != 0)) {
