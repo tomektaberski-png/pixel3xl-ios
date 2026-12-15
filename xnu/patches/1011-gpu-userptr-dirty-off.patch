@@ -1,0 +1,20 @@
+Pixel 3 XL: GPU user-pointer dirty tracking (1007) off by default
+
+With kern.bluegpu_uptr_dirty=1 the GPU kept reusing pages it took for unchanged, and
+missed CPU writes made by other processes into memory the render server samples:
+Safari's page tiles stayed black (example.com drawn only in part, youtube.com all
+black) and Spotlight's app icons were drawn empty. With 0 both draw correctly. The
+sysctl stays, for measuring.
+diff --git bsd/dev/blueline_gpu_mem.c bsd/dev/blueline_gpu_mem.c
+index 1adee61..4409c57 100644
+--- a/bsd/dev/blueline_gpu_mem.c
++++ b/bsd/dev/blueline_gpu_mem.c
+@@ -38,7 +38,7 @@
+ #include <sys/sysctl.h>
+ /* 1007: clean only the USERPTR pages the CPU wrote (BlueGPUUserClient.cpp). On by default (A/B in
+  * one boot: stutter 12.2/11.3% -> 2.7/3.3%, GEM_SUBMIT 5.3 -> 0.7 ms); kern.bluegpu_uptr_dirty=0: whole BOs. */
+-int bluegpu_uptr_dirty = 1;
++int bluegpu_uptr_dirty = 0;	/* 1011: off, it missed CPU writes of other processes (Safari tiles, icons drawn black) */
+ SYSCTL_INT(_kern, OID_AUTO, bluegpu_uptr_dirty, CTLFLAG_RW | CTLFLAG_LOCKED, &bluegpu_uptr_dirty, 0,
+     "1007: at a submit, clean only the USERPTR pages modified since their last clean");
+ /* 1008: an app's GPU job waits up to this many ms for its clients' previous one (BlueGPUUserClient.cpp); 0: off */
