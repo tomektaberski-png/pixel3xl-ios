@@ -58,6 +58,27 @@ workflows:
       - out/blueeagl.dylib
       - out/SHA256SUMS
 
+  store:
+    name: BlueStore.app
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: latest
+    triggering:
+      events: [push]
+      branch_patterns:
+        - pattern: master
+      cancel_previous_builds: true
+    when:
+      changeset:
+        includes: ['tools/apps/store/**', 'tools/bluerun/blueinstall_core.*', 'tools/bluerun/bluezip.*']
+    scripts:
+      - name: BlueStore.app
+        script: tools/apps/store/build.sh
+    artifacts:
+      - tools/apps/store/out/BlueStore.ipa
+      - tools/apps/store/out/SHA256SUMS
+
   mesa:
     name: Mesa (bluegl.dylib, bluevk.dylib)
     instance_type: mac_mini_m2

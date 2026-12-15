@@ -1,0 +1,67 @@
+{
+  "name": "BlueStore",
+  "about": "Apps whose authors publish iOS builds themselves (GitHub releases). Each entry names the repository and the release file; BlueStore asks GitHub for the newest one. Add other catalogs (the AltStore source JSON format) under Updates > Sources.",
+  "apps": [
+    {
+      "key": "yattee",
+      "name": "Yattee",
+      "subtitle": "Videos without the ads",
+      "developer": "Yattee contributors",
+      "category": "app",
+      "accent": "#E5484D",
+      "repo": "yattee/yattee",
+      "asset": "-iOS\\.ipa$",
+      "prerelease": true,
+      "bundle": "stream.yattee.app",
+      "about": "An open-source client for YouTube and other video sites through Invidious and Piped servers. Subscriptions, playlists and picture in picture, with no tracking. The iOS builds are 2.0 betas."
+    },
+    {
+      "key": "utm-se",
+      "name": "UTM SE",
+      "subtitle": "Virtual machines on your phone",
+      "developer": "UTM",
+      "category": "app",
+      "accent": "#3B82F6",
+      "repo": "utmapp/UTM",
+      "asset": "^UTM-SE\\.ipa$",
+      "prerelease": false,
+      "about": "Runs other operating systems in a window: Linux, old Windows and more, through QEMU. The SE build needs no JIT, so it works here, slowly."
+    },
+    {
+      "key": "delta",
+      "name": "Delta",
+      "subtitle": "Classic console emulator",
+      "developer": "Riley Testut",
+      "category": "game",
+      "accent": "#8B5CF6",
+      "repo": "rileytestut/Delta",
+      "asset": "\\.ipa$",
+      "prerelease": false,
+      "about": "Plays games for classic Nintendo consoles from game files you own. Save states, fast forward, cheats and controller support."
+    },
+    {
+      "key": "pojav",
+      "name": "PojavLauncher",
+      "subtitle": "Minecraft: Java Edition launcher",
+      "developer": "PojavLauncher Team",
+      "category": "game",
+      "accent": "#22C55E",
+      "repo": "PojavLauncherTeam/PojavLauncher_iOS",
+      "asset": "-ios\\.ipa$",
+      "prerelease": false,
+      "about": "Starts Minecraft: Java Edition and its mods on iOS. Needs your own Minecraft account; the game itself is downloaded after you sign in."
+    },
+    {
+      "key": "ish",
+      "name": "iSH",
+      "subtitle": "Linux shell in your pocket",
+      "developer": "iSH contributors",
+      "category": "app",
+      "accent": "#64748B",
+      "repo": "ish-app/ish",
+      "asset": "^iSH\\.ipa$",
+      "prerelease": true,
+      "about": "An Alpine Linux shell that runs locally: apk packages, ssh, git, python. The builds are test builds."
+    }
+  ]
+}

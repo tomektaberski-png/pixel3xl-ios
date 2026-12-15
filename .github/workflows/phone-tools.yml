@@ -44,6 +44,11 @@ jobs:
           tools/apps/installer/build.sh
           cp tools/apps/installer/out/BlueInstaller.ipa "$RUNNER_TEMP/"
 
+      - name: BlueStore.app
+        run: |
+          tools/apps/store/build.sh
+          cp tools/apps/store/out/BlueStore.ipa "$RUNNER_TEMP/"
+
       - name: Pack as root paths
         run: |
           R=$RUNNER_TEMP/root
@@ -66,3 +71,4 @@ jobs:
           path: |
             ${{ runner.temp }}/phone-tools.tar
             ${{ runner.temp }}/BlueInstaller.ipa
+            ${{ runner.temp }}/BlueStore.ipa
